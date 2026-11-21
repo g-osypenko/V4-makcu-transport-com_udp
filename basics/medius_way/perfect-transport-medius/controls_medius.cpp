@@ -614,13 +614,41 @@ int runReconnect() {
     (void)tInjEnd;
 
     // Фаза руки: поток CATCH после переподключения и блокировка X.
+    // Ждёт начала движения руки до 30 с (по Raw Input любого устройства или по CATCH), затем меряет 4 с. Так видно и
+    // «не водили», и «водили, а поток CATCH после переподключения молчит».
     int64_t hA = 0, hZ = 0;
+    bool handStarted = false;
     if (tReconn && !g_stop.load()) {
         say(L"ВОДИТЕ МЫШЬЮ КРУГАМИ, НЕ ОСТАНАВЛИВАЯСЬ", L"X заблокирован: курсор должен ходить только вверх-вниз");
-        sleepMs(800.0);
+        Beep(1000, 180);
+        Sleep(120);
+        Beep(1000, 180);
+        const size_t raw0 = g_rawN.load(std::memory_order_acquire);
+        size_t cat0;
+        {
+            std::lock_guard<std::mutex> g(cm);
+            cat0 = cat.size();
+        }
+        const int64_t until = Q::now() + Q::fromUs(30e6);
+        while (Q::now() < until && !g_stop.load()) {
+            const size_t rn = g_rawN.load(std::memory_order_acquire);
+            size_t moving = 0;
+            for (size_t i = raw0; i < rn; ++i) moving += (g_raw[i].dx || g_raw[i].dy) ? 1 : 0;
+            size_t cn;
+            {
+                std::lock_guard<std::mutex> g(cm);
+                cn = cat.size();
+            }
+            if (moving > 30 || cn - cat0 > 30) {
+                handStarted = true;
+                break;
+            }
+            sleepMs(10.0);
+        }
         hA = Q::now();
-        sleepMs(4000.0);
+        if (handStarted) sleepMs(4000.0);
         hZ = Q::now();
+        std::printf("[ ] рука %s\n", handStarted ? "пошла, мерили 4 с" : "за 30 с не двигалась");
     }
     const bool side2End = side2Down();
     tx.release(Button::Side2);
@@ -663,14 +691,18 @@ int runReconnect() {
     std::printf("  библиотека: переподключений %llu, перезапусков чипа %llu, CRC-отбросов %llu\n", static_cast<unsigned long long>(s.reconnects - rc0),
         static_cast<unsigned long long>(s.restarts - rs0), static_cast<unsigned long long>(s.crcDrops));
 
-    const bool handOk = catN > 100 && cy > 300;
+    const bool handOk = handStarted && catN > 100 && cy > 300;
     const bool lockHeld = handOk && win.first * 100 < cx && win.second * 100 > cy * 95;
+    if (handStarted && catN == 0 && win.second > 300) {
+        std::printf("  [!] рука шла (Windows Y %lld), а поток CATCH после переподключения молчит: подписка не восстановлена\n",
+            static_cast<long long>(win.second));
+    }
     const bool okAll = tReconn && side2BeforeDown && tSide2DownAgain && side2End && !side2AfterRelease && tRawAfter && pathErr >= 0 && pathErr <= 2;
     std::printf("итог: переподключение %s; side2 %s; движение %s; рука %s\n", tReconn ? "есть" : "НЕТ",
         (side2BeforeDown && tSide2DownAgain && side2End) ? "повторена после переподключения" : "НЕ повторена",
         (tRawAfter && pathErr >= 0 && pathErr <= 2) ? "идёт, путь точный" : "НЕ сошлось",
-        !handOk ? "не водили - не зачётно" : lockHeld ? "видна потоком, блокировка X повторена" : "НЕ СОШЛОСЬ (поток или блокировка X)");
-    return okAll && (!handOk || lockHeld) ? 0 : 3;
+        !handStarted ? "не водили - не зачётно" : lockHeld ? "видна потоком, блокировка X повторена" : "НЕ СОШЛОСЬ (поток или блокировка X)");
+    return okAll && (!handStarted || lockHeld) ? 0 : 3;
 }
 
 }  // namespace
