@@ -409,6 +409,207 @@ int runMediusStress(double seconds) {
     return lostAt ? 3 : 0;
 }
 
+// ---- --scale: какая доля руки доходит до Windows под масштабом платы ----------------------
+// CATCH отдаёт движение настоящей мыши до масштаба и до инжекта, Raw Input - то, что дошло до Windows (рука после
+// масштаба + инжект). Доля = сумма |рука в Windows| / сумма |CATCH| по окнам 50 мс; с инжектом рука в Windows = Raw
+// минус отправленный инжект, сдвинутый на его задержку (подбирается по отрезку 100 %).
+std::vector<int> g_scalePct{100, 75, 50, 25, 10, 0};
+int g_scaleSegMs = 6000;
+std::string g_scaleInj = "both";  // off | on | both: проход без инжекта, с инжектом или оба по очереди
+std::string g_scaleDirName = "both";
+bool g_scaleMode = false;
+
+struct TimedXY {
+    int64_t t;
+    int32_t dx, dy;
+};
+
+struct Seg {
+    int pct;
+    bool inj;
+    int64_t a, z;
+    bool focusLost;
+};
+
+// Окна 50 мс на [a, z): L1 руки в Windows и L1 CATCH; err - L1 разности (для подбора задержки инжекта).
+struct ShareRes {
+    double hand = 0, cat = 0, err = 0;
+    size_t catchEv = 0, raw = 0;
+};
+
+ShareRes shareOf(const Seg& s, const std::vector<TimedXY>& cat, const std::vector<TimedXY>& inj, int64_t lag) {
+    const int64_t w = Q::fromUs(50000.0);
+    const size_t nRaw = g_rawN.load(std::memory_order_acquire);
+    ShareRes r;
+    for (int64_t a = s.a; a + w <= s.z; a += w) {
+        const int64_t z = a + w;
+        int64_t rx = 0, ry = 0, cx = 0, cy = 0, ix = 0, iy = 0;
+        for (size_t i = 0; i < nRaw; ++i) {
+            if (g_raw[i].t >= a && g_raw[i].t < z) {
+                rx += g_raw[i].dx;
+                ry += g_raw[i].dy;
+                ++r.raw;
+            }
+        }
+        for (const auto& e : cat) {
+            if (e.t >= a && e.t < z) {
+                cx += e.dx;
+                cy += e.dy;
+                ++r.catchEv;
+            }
+        }
+        if (s.inj) {
+            for (const auto& e : inj) {
+                if (e.t + lag >= a && e.t + lag < z) {
+                    ix += e.dx;
+                    iy += e.dy;
+                }
+            }
+        }
+        const int64_t hx = rx - ix, hy = ry - iy;
+        r.hand += static_cast<double>(std::llabs(hx) + std::llabs(hy));
+        r.cat += static_cast<double>(std::llabs(cx) + std::llabs(cy));
+        r.err += static_cast<double>(std::llabs(hx - cx) + std::llabs(hy - cy));
+    }
+    return r;
+}
+
+int runScale() {
+    uint8_t dir = MEDIUS_DIRECTION_BOTH;
+    if (g_scaleDirName == "against") dir = MEDIUS_DIRECTION_AGAINST;
+    else if (g_scaleDirName == "with") dir = MEDIUS_DIRECTION_WITH;
+    else if (g_scaleDirName != "both") {
+        std::printf("[-] --dir both | against | with\n");
+        return 2;
+    }
+    MediusDevice* dev = nullptr;
+    const MediusStatus os = g_port.empty() ? medius_device_find(&dev) : medius_device_open(g_port.c_str(), &dev);
+    if (os != MEDIUS_STATUS_OK || !dev) {
+        std::printf("[-] плата medius не открылась: %s (дашборд в браузере держит порт? Disconnect)\n", st(os));
+        return 1;
+    }
+    MediusVersion v{};
+    MediusRenderStatus rs{};
+    medius_device_query_version(dev, &v);
+    medius_device_query_render(dev, &rs);
+    std::printf("[+] medius fw %u.%u.%u, render mode %d full %u ready %u; масштаб на X и Y, направление %s, отрезок %d мс, инжект: %s\n",
+        v.fw_major, v.fw_minor, v.fw_patch, static_cast<int>(rs.mode), rs.full, rs.ready, g_scaleDirName.c_str(), g_scaleSegMs,
+        g_scaleInj.c_str());
+    if (dir != MEDIUS_DIRECTION_BOTH && g_scaleInj == "off") {
+        std::printf("[!] with/against без инжекта ничего не делают (нет направления инжекта)\n");
+    }
+
+    // Поток физики: метка QPC в момент приёма.
+    std::vector<TimedXY> cat;
+    cat.reserve(1 << 20);
+    std::mutex catM;
+    std::atomic<bool> catStop{false};
+    MediusEventStream* cs = nullptr;
+    MediusCatchFilter f = medius_catch_filter_watch_axes();
+    const MediusStatus cst = medius_device_catch_events(dev, &f, 1, &cs);
+    if (cst != MEDIUS_STATUS_OK) {
+        std::printf("[-] CATCH не включился: %s - мерить нечем\n", st(cst));
+        medius_device_free(dev);
+        return 1;
+    }
+    std::thread cth([&] {
+        MediusCatchEvent e{};
+        while (!catStop.load()) {
+            if (!medius_event_stream_recv_timeout(cs, 100, &e)) continue;
+            if (e.kind != MEDIUS_CATCH_EVENT_KIND_MOTION) continue;
+            std::lock_guard<std::mutex> g(catM);
+            cat.push_back({Q::now(), e.data.motion.dx, e.data.motion.dy});
+        }
+    });
+
+    std::vector<bool> passes;
+    if (g_scaleInj == "off" || g_scaleInj == "both") passes.push_back(false);
+    if (g_scaleInj == "on" || g_scaleInj == "both") passes.push_back(true);
+    static wchar_t small[16][96];
+    std::vector<TimedXY> inj;
+    inj.reserve(1 << 20);
+    std::vector<Seg> segs;
+    const MediusLockTarget tx = medius_lock_target_axis(MEDIUS_LOCK_TARGET_KIND_X);
+    const MediusLockTarget ty = medius_lock_target_axis(MEDIUS_LOCK_TARGET_KIND_Y);
+    say(L"ВОДИТЕ МЫШЬЮ КРУГАМИ, НЕ ОСТАНАВЛИВАЯСЬ", L"масштаб руки: подготовка");
+    sleepMs(1500.0);
+    double phase = 0.0, fx = 0.0, fy = 0.0;
+    int k = 0;
+    for (bool injOn : passes) {
+        for (int pct : g_scalePct) {
+            if (g_stop.load()) break;
+            const int si = k++ % 16;
+            std::swprintf(small[si], 96, L"доля руки %d %%%ls; Esc - досрочно", pct, injOn ? L", курсор ходит кругами сам" : L"");
+            say(L"ВОДИТЕ МЫШЬЮ КРУГАМИ, НЕ ОСТАНАВЛИВАЯСЬ", small[si]);
+            const MediusStatus a = medius_device_scale(dev, tx, dir, static_cast<int16_t>(pct));
+            const MediusStatus b = medius_device_scale(dev, ty, dir, static_cast<int16_t>(pct));
+            if (a != MEDIUS_STATUS_OK || b != MEDIUS_STATUS_OK) std::printf("[-] scale %d %%: %s / %s\n", pct, st(a), st(b));
+            const int64_t t0 = Q::now(), ta = t0 + Q::fromUs(400000.0), tz = ta + Q::fromUs(g_scaleSegMs * 1000.0);
+            bool focusLost = false;
+            int64_t due = t0;
+            while (Q::now() < tz && !g_stop.load()) {
+                spinUntil(due);
+                due += Q::fromUs(1000.0);
+                if (!foreground()) focusLost = true;
+                if (!injOn) continue;
+                const double r = 60.0, w = 2.0 * 3.14159265358979 / 300.0;
+                fx += -r * w * std::sin(phase);
+                fy += r * w * std::cos(phase);
+                phase += w;
+                const int64_t ix = std::llround(fx), iy = std::llround(fy);
+                fx -= static_cast<double>(ix);
+                fy -= static_cast<double>(iy);
+                if ((ix || iy) && medius_device_move_rel(dev, static_cast<int16_t>(ix), static_cast<int16_t>(iy)) == MEDIUS_STATUS_OK) {
+                    inj.push_back({Q::now(), static_cast<int32_t>(ix), static_cast<int32_t>(iy)});
+                }
+            }
+            segs.push_back({pct, injOn, ta, tz, focusLost});
+        }
+    }
+    medius_device_unlock(dev, tx, MEDIUS_DIRECTION_BOTH);
+    medius_device_unlock(dev, ty, MEDIUS_DIRECTION_BOTH);
+    sleepMs(300.0);
+    catStop = true;
+    cth.join();
+    medius_event_stream_close(cs);
+    medius_event_stream_free(cs);
+    medius_device_reset(dev);
+    medius_device_free(dev);
+    say(L"ГОТОВО");
+
+    // Задержка инжекта до Windows: подбор по отрезку 100 % с инжектом (там рука в Windows должна совпасть с CATCH).
+    int64_t lag = Q::fromUs(3500.0);
+    for (const auto& s : segs) {
+        if (!s.inj || s.pct != 100) continue;
+        double best = -1;
+        for (double ms = 0.0; ms <= 10.0; ms += 0.5) {
+            const ShareRes r = shareOf(s, cat, inj, Q::fromUs(ms * 1000.0));
+            if (best < 0 || r.err < best) {
+                best = r.err;
+                lag = Q::fromUs(ms * 1000.0);
+            }
+        }
+        std::printf("[+] задержка инжекта до Windows по отрезку 100 %%: %.1f мс\n", Q::toUs(lag) / 1000.0);
+        break;
+    }
+    std::printf("инжект | задано, %% | рука по CATCH | рука в Windows | доля, %% | ошибка окон, %% | CATCH соб. | Raw сообщ. | замечания\n");
+    for (const auto& s : segs) {
+        const ShareRes r = shareOf(s, cat, inj, lag);
+        const double share = r.cat > 0 ? 100.0 * r.hand / r.cat : 0.0;
+        std::string note;
+        if (r.cat < 2000) note += "мало движения руки - не зачётно; ";
+        if (s.focusLost) note += "окно теряло фокус - Raw Input прорежен; ";
+        std::printf("%6s | %9d | %13.0f | %14.0f | %7.1f | %14.1f | %10zu | %10zu | %s\n", s.inj ? "да" : "нет", s.pct, r.cat, r.hand,
+            share, r.cat > 0 ? 100.0 * r.err / r.cat : 0.0, r.catchEv, r.raw, note.c_str());
+    }
+    std::printf("доля = сумма |рука в Windows| / сумма |рука по CATCH| по окнам 50 мс; при 0 %% с инжектом остаток - ошибка вычета инжекта\n");
+    if (dir != MEDIUS_DIRECTION_BOTH) {
+        std::printf("[!] направление %s: масштаб действует только на часть движения руки (по/против инжекта), доля - по всему движению\n",
+            g_scaleDirName.c_str());
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -422,13 +623,25 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--slog") == 0 && more) g_stressLog = argv[++i];
         else if (std::strcmp(argv[i], "--hand") == 0) g_hand = true;
         else if (std::strcmp(argv[i], "--now") == 0) g_now = true;
-        else {
-            std::printf("medius_stress.exe [--port COM5] --stress S [--load inject,query,catch,busy | idle] [--now] [--hand] [--slog FILE]\n");
+        else if (std::strcmp(argv[i], "--scale") == 0) g_scaleMode = true;
+        else if (std::strcmp(argv[i], "--seg") == 0 && more) g_scaleSegMs = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--inj") == 0 && more) g_scaleInj = argv[++i];
+        else if (std::strcmp(argv[i], "--dir") == 0 && more) g_scaleDirName = argv[++i];
+        else if (std::strcmp(argv[i], "--duty") == 0 && more) {
+            g_scalePct.clear();
+            for (const char* p = argv[++i]; *p;) {
+                g_scalePct.push_back(std::atoi(p));
+                while (*p && *p != ',') ++p;
+                if (*p == ',') ++p;
+            }
+        } else {
+            std::printf("medius_stress.exe [--port COM5] --stress S [--load inject,query,catch,busy | idle] [--now] [--hand] [--slog FILE]\n"
+                        "medius_stress.exe [--port COM5] --scale [--duty 100,75,50,25,10,0] [--seg MS] [--inj off|on|both] [--dir both|against|with]\n");
             return 2;
         }
     }
-    if (g_stressS <= 0.0) {
-        std::printf("нужен --stress S\n");
+    if (g_stressS <= 0.0 && !g_scaleMode) {
+        std::printf("нужен --stress S или --scale\n");
         return 2;
     }
     SetConsoleCtrlHandler(onCtrl, TRUE);
@@ -442,7 +655,7 @@ int main(int argc, char** argv) {
     if (!waitClick(300.0)) {
         std::printf("[-] клика в окно теста не было, тест не запускался\n");
     } else {
-        rc = runMediusStress(g_stressS);
+        rc = g_scaleMode ? runScale() : runMediusStress(g_stressS);
     }
     g_cleanDone = true;
     Sleep(800);
