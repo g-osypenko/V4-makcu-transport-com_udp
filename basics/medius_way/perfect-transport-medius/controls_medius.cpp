@@ -11,6 +11,13 @@
 //                                                  рендерера (setImmediate). Хвост - от возврата последнего move() до
 //                                                  последнего сообщения Raw Input с движением; задержка - сдвиг, при
 //                                                  котором путь Windows ближе всего к отправленному.
+//   controls_medius.exe [--port COM5] --reconnect [--wait 120]
+//                                                  переподключение: эталон держит инжектированную side2 и блокировку X
+//                                                  руки, курсор крутит круги. Владелец ВЫДЁРГИВАЕТ USB2 (средний) на
+//                                                  3-5 с и вставляет обратно, мышь не трогает. Смотрит: когда Windows
+//                                                  видит side2 отпущенной (плата сама отпускает через 1 с тишины) и снова
+//                                                  нажатой (библиотека повторила после переподключения), когда пошло
+//                                                  движение, потом 4 с ВОДИТЬ МЫШЬЮ: поток руки жив, X заблокирован.
 //
 // Окно, клик для старта, ClipCursor и Raw Input - из basics/track_bench.h (курсор заперт в окне: клики эталона
 // попадают в окно теста). Надписи окна и сообщения в чате должны совпадать.
@@ -453,6 +460,219 @@ int runTail() {
     return moveErr ? 3 : 0;
 }
 
+// ---- --reconnect -------------------------------------------------------------------------
+double g_reconnectWaitS = 120.0;
+
+int runReconnect() {
+    medius_ref::Transport tx;
+    if (!openTx(tx)) return 1;
+    // Рука по CATCH с отметкой времени (для фазы «водите» после переподключения).
+    std::mutex cm;
+    std::vector<std::pair<int64_t, std::pair<int, int>>> cat;
+    cat.reserve(1 << 18);
+    tx.stopPhysical();
+    tx.startPhysical([&](int dx, int dy, int64_t q) {
+        std::lock_guard<std::mutex> g(cm);
+        cat.push_back({q, {dx, dy}});
+    });
+    const bool pressOk = tx.press(Button::Side2);
+    const bool lockOk = tx.setLock(medius_ref::Axis::X, medius_ref::Dir::Both, true);
+    std::printf("[+] side2 нажата инжектом: %s; блокировка X руки: %s\n", pressOk ? "да" : "НЕТ", lockOk ? "да" : "НЕТ");
+    say(L"НЕ ТРОГАЙТЕ МЫШЬ", L"подготовка: курсор крутит круги");
+
+    // Журнал событий по времени.
+    const int64_t t0 = Q::now();
+    auto sec = [&](int64_t t) { return Q::toUs(t - t0) / 1e6; };
+    auto side2Down = [] { return (GetAsyncKeyState(VK_XBUTTON2) & 0x8000) != 0; };
+    int64_t tFirstErr = 0, tLastErr = 0, tReconn = 0, tFirstOkAfter = 0, tSide2Up = 0, tSide2DownAgain = 0, tRawAfter = 0;
+    bool side2BeforeDown = false;
+    uint64_t errors = 0, okBefore = 0, okAfter = 0;
+    const uint64_t rc0 = tx.stats().reconnects, rs0 = tx.stats().restarts;
+    MediusStatus firstErrStatus = MEDIUS_STATUS_OK;
+    double maxCallDuringUs = 0.0;
+    std::vector<int64_t> afterT;  // QPC возврата move() после переподключения
+    std::vector<std::pair<int64_t, int64_t>> afterSum;
+    int64_t afterX = 0, afterY = 0;
+
+    double phase = 0.0, fx = 0.0, fy = 0.0;
+    int64_t pendX = 0, pendY = 0;
+    int64_t due = Q::now();
+    int64_t prompted = 0;
+    int64_t lastLog = Q::now();
+    const int64_t giveUp = Q::now() + Q::fromUs(g_reconnectWaitS * 1e6);
+    bool done = false;
+    uint64_t tick = 0;
+    while (!g_stop.load() && !done) {
+        spinUntil(due);
+        due += Q::fromUs(1000.0);
+        if (Q::now() > due + Q::fromUs(50000.0)) due = Q::now();  // move висел (переподключение) - не догонять пачкой
+        ++tick;
+        const int64_t now = Q::now();
+        if (!prompted && sec(now) > 2.0) {
+            side2BeforeDown = side2Down();
+            say(L"ВЫДЕРНИТЕ USB2 (СРЕДНИЙ) НА 3-5 С И ВСТАВЬТЕ ОБРАТНО", L"мышь не трогать; курсор крутит круги");
+            std::printf("[ ] %.1f с: просьба выдернуть USB2; side2 в Windows сейчас %s\n", sec(now), side2BeforeDown ? "нажата" : "НЕ нажата");
+            prompted = now;
+        }
+        const double r = 120.0, w = 2.0 * 3.14159265358979 / 300.0;
+        fx += -r * w * std::sin(phase);
+        fy += r * w * std::cos(phase);
+        phase += w;
+        const int64_t ix = std::llround(fx), iy = std::llround(fy);
+        fx -= static_cast<double>(ix);
+        fy -= static_cast<double>(iy);
+        pendX += ix;
+        pendY += iy;
+        if (pendX || pendY) {
+            const int64_t a = Q::now();
+            const bool ok = tx.move(static_cast<int32_t>(pendX), static_cast<int32_t>(pendY));
+            const int64_t z = Q::now();
+            if (tFirstErr && !tFirstOkAfter) maxCallDuringUs = std::max(maxCallDuringUs, Q::toUs(z - a));
+            if (ok) {
+                if (tFirstErr) {
+                    // Все удачные move после первой ошибки; в итог идут только те, что после последней ошибки.
+                    if (tReconn && !tFirstOkAfter) tFirstOkAfter = z;
+                    ++okAfter;
+                    afterX += pendX;
+                    afterY += pendY;
+                    afterT.push_back(z);
+                    afterSum.push_back({afterX, afterY});
+                } else {
+                    ++okBefore;
+                }
+            } else {
+                ++errors;
+                if (!tFirstErr) {
+                    tFirstErr = z;
+                    firstErrStatus = tx.stats().lastError;
+                    std::printf("[ ] %.2f с: первая ошибка move: %s\n", sec(z), medius_ref::statusName(firstErrStatus));
+                    say(L"USB2 ВЫДЕРНУТ - ВСТАВЬТЕ ЕГО ОБРАТНО", L"мышь не трогать");
+                }
+                tLastErr = z;
+            }
+            pendX = pendY = 0;  // при ошибке дельта пропадает: путь после переподключения считаем отдельно
+        }
+        // Состояние side2 в Windows.
+        if (prompted) {
+            const bool d = side2Down();
+            if (!d && !tSide2Up && side2BeforeDown) {
+                tSide2Up = now;
+                std::printf("[ ] %.2f с: side2 в Windows отпущена (%s)\n", sec(now),
+                    tFirstErr ? (std::to_string(static_cast<int>(Q::toUs(now - tFirstErr) / 1000.0)) + " мс после первой ошибки move").c_str()
+                              : "ошибок move ещё не было");
+            }
+            if (d && tSide2Up && !tSide2DownAgain) {
+                tSide2DownAgain = now;
+                std::printf("[ ] %.2f с: side2 в Windows снова нажата\n", sec(now));
+            }
+        }
+        if ((tick & 15) == 0 && !tReconn && prompted) {
+            const auto s = tx.stats();
+            if (s.reconnects > rc0) {
+                tReconn = Q::now();
+                std::printf("[ ] %.2f с: библиотека переподключилась (счётчик %llu), от первой ошибки move %.2f с\n", sec(tReconn),
+                    static_cast<unsigned long long>(s.reconnects - rc0), tFirstErr ? Q::toUs(tReconn - tFirstErr) / 1e6 : -1.0);
+                say(L"НЕ ТРОГАЙТЕ МЫШЬ", L"переподключилось, проверка 5 с");
+            }
+        }
+        if (now - lastLog > Q::fromUs(1e6)) {
+            lastLog = now;
+            const auto s = tx.stats();
+            std::printf("    %.0f с: move ok до %llu / после %llu, ошибок %llu, side2 %s, переподключений %llu, Raw сообщений %zu\n", sec(now),
+                static_cast<unsigned long long>(okBefore), static_cast<unsigned long long>(okAfter), static_cast<unsigned long long>(errors),
+                side2Down() ? "нажата" : "отпущена", static_cast<unsigned long long>(s.reconnects - rc0), g_rawN.load());
+        }
+        if (tReconn && now - tReconn > Q::fromUs(5e6)) done = true;
+        if (!tReconn && now > giveUp) {
+            std::printf("[-] за %.0f с переподключения не было (%s)\n", g_reconnectWaitS, tFirstErr ? "USB2 выдернули, библиотека не вернулась" : "ошибок move не было - USB2 не выдергивали?");
+            break;
+        }
+    }
+    const int64_t tInjEnd = Q::now();
+    sleepMs(300.0);
+    // Движение в Windows после переподключения.
+    double pathErr = -1.0;
+    if (tReconn) {
+        const Track tr = buildTrack(tReconn, Q::now());
+        for (size_t i = 0; i < tr.t.size(); ++i) {
+            if ((tr.dx[i] || tr.dy[i]) && tr.t[i] > tReconn) {
+                tRawAfter = tr.t[i];
+                break;
+            }
+        }
+        // Путь после переподключения: удачные move после последней ошибки против Windows с момента первого из них.
+        size_t k0 = 0;
+        while (k0 < afterT.size() && afterT[k0] <= tLastErr) ++k0;
+        if (k0 < afterT.size()) {
+            const int64_t base = Q::fromUs(1.0);
+            const Track t2 = buildTrack(afterT[k0] - base, Q::now());
+            const int64_t bx = k0 ? afterSum[k0 - 1].first : 0, by = k0 ? afterSum[k0 - 1].second : 0;
+            pathErr = static_cast<double>(std::llabs(t2.cx.back() - (afterSum.back().first - bx)) + std::llabs(t2.cy.back() - (afterSum.back().second - by)));
+            if (k0) std::printf("[ ] удачных move между первой и последней ошибкой: %zu (в путь не входят)\n", k0);
+        }
+    }
+    (void)tInjEnd;
+
+    // Фаза руки: поток CATCH после переподключения и блокировка X.
+    int64_t hA = 0, hZ = 0;
+    if (tReconn && !g_stop.load()) {
+        say(L"ВОДИТЕ МЫШЬЮ КРУГАМИ, НЕ ОСТАНАВЛИВАЯСЬ", L"X заблокирован: курсор должен ходить только вверх-вниз");
+        sleepMs(800.0);
+        hA = Q::now();
+        sleepMs(4000.0);
+        hZ = Q::now();
+    }
+    const bool side2End = side2Down();
+    tx.release(Button::Side2);
+    tx.setLock(medius_ref::Axis::X, medius_ref::Dir::Both, false);
+    sleepMs(100.0);
+    const bool side2AfterRelease = side2Down();
+    const auto phys = tx.physical();
+    const auto s = tx.stats();
+    tx.close();
+    say(L"ГОТОВО");
+
+    auto ms = [&](int64_t a, int64_t b) { return (a && b) ? Q::toUs(b - a) / 1000.0 : -1.0; };
+    std::printf("\nитог переподключения:\n");
+    std::printf("  move до обрыва %llu, ошибок %llu (первая: %s), после переподключения %llu; самый долгий move во время обрыва %.1f мс\n",
+        static_cast<unsigned long long>(okBefore), static_cast<unsigned long long>(errors), medius_ref::statusName(firstErrStatus),
+        static_cast<unsigned long long>(okAfter), maxCallDuringUs / 1000.0);
+    std::printf("  обрыв -> переподключение библиотеки: %.0f мс (это включает время, пока кабель был выдернут)\n", ms(tFirstErr, tReconn));
+    std::printf("  последняя ошибка move -> переподключение: %.0f мс; переподключение -> первый удачный move: %.0f мс\n", ms(tLastErr, tReconn),
+        ms(tReconn, tFirstOkAfter));
+    std::printf("  переподключение -> первое движение в Windows: %.1f мс; путь после переподключения: расхождение %.0f отсчётов\n", ms(tReconn, tRawAfter), pathErr);
+    std::printf("  side2 в Windows: до обрыва %s; отпущена через %.0f мс после первой ошибки; снова нажата через %.0f мс после переподключения; "
+                "в конце %s; после release %s\n",
+        side2BeforeDown ? "нажата" : "НЕ нажата", ms(tFirstErr, tSide2Up), ms(tReconn, tSide2DownAgain), side2End ? "нажата" : "НЕ нажата",
+        side2AfterRelease ? "НЕ отпущена" : "отпущена");
+    int64_t cx = 0, cy = 0, catN = 0;
+    {
+        std::lock_guard<std::mutex> g(cm);
+        for (const auto& e : cat) {
+            if (e.first >= hA && e.first < hZ) {
+                cx += std::abs(e.second.first);
+                cy += std::abs(e.second.second);
+                ++catN;
+            }
+        }
+    }
+    const auto win = rawL1(hA, hZ);
+    std::printf("  рука после переподключения: CATCH событий %lld, |X|,|Y| %lld,%lld; в Windows %lld,%lld; поток жив %s, потеряно %llu\n",
+        static_cast<long long>(catN), static_cast<long long>(cx), static_cast<long long>(cy), static_cast<long long>(win.first),
+        static_cast<long long>(win.second), phys.live ? "да" : "НЕТ", static_cast<unsigned long long>(phys.dropped));
+    std::printf("  библиотека: переподключений %llu, перезапусков чипа %llu, CRC-отбросов %llu\n", static_cast<unsigned long long>(s.reconnects - rc0),
+        static_cast<unsigned long long>(s.restarts - rs0), static_cast<unsigned long long>(s.crcDrops));
+
+    const bool handOk = catN > 100 && cy > 300;
+    const bool lockHeld = handOk && win.first * 100 < cx && win.second * 100 > cy * 95;
+    const bool okAll = tReconn && side2BeforeDown && tSide2DownAgain && side2End && !side2AfterRelease && tRawAfter && pathErr >= 0 && pathErr <= 2;
+    std::printf("итог: переподключение %s; side2 %s; движение %s; рука %s\n", tReconn ? "есть" : "НЕТ",
+        (side2BeforeDown && tSide2DownAgain && side2End) ? "повторена после переподключения" : "НЕ повторена",
+        (tRawAfter && pathErr >= 0 && pathErr <= 2) ? "идёт, путь точный" : "НЕ сошлось",
+        !handOk ? "не водили - не зачётно" : lockHeld ? "видна потоком, блокировка X повторена" : "НЕ СОШЛОСЬ (поток или блокировка X)");
+    return okAll && (!handOk || lockHeld) ? 0 : 3;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -465,6 +685,8 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--clicks") == 0) clicks = true, ++modes;
         else if (std::strcmp(argv[i], "--locks") == 0) locks = true, ++modes;
         else if (std::strcmp(argv[i], "--tail") == 0) tail = true, ++modes;
+        else if (std::strcmp(argv[i], "--reconnect") == 0) ++modes;
+        else if (std::strcmp(argv[i], "--wait") == 0 && i + 1 < argc) g_reconnectWaitS = std::max(10.0, std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--trials") == 0 && i + 1 < argc) g_tailTrials = std::max(1, std::atoi(argv[++i]));
         else if (std::strcmp(argv[i], "--dur") == 0 && i + 1 < argc) {
             g_tailDur.clear();
@@ -478,7 +700,7 @@ int main(int argc, char** argv) {
         } else bad = true;
     }
     if (modes != 1 || bad) {
-        std::printf("controls_medius.exe [--port COM5] --clicks | --locks | --tail [--dur 300,1000,3000,10000] [--trials 2]\n");
+        std::printf("controls_medius.exe [--port COM5] --clicks | --locks | --tail [--dur 300,1000,3000,10000] [--trials 2] | --reconnect [--wait 120]\n");
         return 2;
     }
     SetConsoleCtrlHandler(onCtrl, TRUE);
@@ -492,7 +714,7 @@ int main(int argc, char** argv) {
     } else {
         // Отпустить кнопку после стартового клика, чтобы он не попал в замер.
         while ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) && !g_stop.load()) Sleep(5);
-        rc = clicks ? runClicks() : locks ? runLocks() : tail ? runTail() : 2;
+        rc = clicks ? runClicks() : locks ? runLocks() : tail ? runTail() : runReconnect();
     }
     g_cleanDone = true;
     Sleep(800);
