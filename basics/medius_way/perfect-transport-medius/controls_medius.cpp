@@ -420,6 +420,12 @@ int runTail() {
                 const bool pathOk = tr.cx.back() == cx && tr.cy.back() == cy;
                 ++v.runs;
                 if (!pathOk) ++v.pathBad;
+                // stopMovement() выбрасывает недоставленное (замер 2026-11-21: ~5 мс движения) - расхождение ожидаемо.
+                char note[96] = "";
+                if (!pathOk) {
+                    std::snprintf(note, sizeof(note), v.stop ? "  отброшено stopMovement %+lld,%+lld" : "  <-- путь не совпал (мышь трогали?) %+lld,%+lld",
+                        static_cast<long long>(cx - tr.cx.back()), static_cast<long long>(cy - tr.cy.back()));
+                }
                 if (focus) {
                     v.tails.push_back(tail);
                     v.delays.push_back(bestD);
@@ -427,7 +433,7 @@ int runTail() {
                 std::printf("%-9s | %9d | %+5lld,%+5lld | %+5lld,%+5lld | %7zu / %-7zu | %6.2f | %5.2f | %6.2f / %zu | %6.2f | %s%s\n", v.name, dur,
                     static_cast<long long>(cx), static_cast<long long>(cy), static_cast<long long>(tr.cx.back()),
                     static_cast<long long>(tr.cy.back()), st.size(), msgs, firstT ? Q::toUs(firstT - st.front()) / 1000.0 : -1.0, bestD, tail,
-                    after, maxGap, focus ? "да" : "НЕТ - не зачётно", pathOk ? "" : "  <-- путь не совпал (мышь трогали?)");
+                    after, maxGap, focus ? "да" : "НЕТ - не зачётно", note);
             }
         }
     }
@@ -438,8 +444,8 @@ int runTail() {
     std::printf("итог по вариантам (только прогоны с окном в фокусе):\n");
     for (const auto& v : vars) {
         const double mx = v.tails.empty() ? -1.0 : *std::max_element(v.tails.begin(), v.tails.end());
-        std::printf("  %-9s: хвост медиана %.2f мс, max %.2f мс; задержка медиана %.2f мс; путь не совпал %d из %d\n", v.name, median(v.tails), mx,
-            median(v.delays), v.pathBad, v.runs);
+        std::printf("  %-9s: хвост медиана %.2f мс, max %.2f мс; задержка медиана %.2f мс; путь %s %d из %d\n", v.name, median(v.tails), mx,
+            median(v.delays), v.stop ? "короче отправленного (выброшено)" : "не совпал", v.pathBad, v.runs);
     }
     std::printf("move(): %llu, ошибок %d, самый долгий вызов %.0f мкс; библиотека: CRC-отбросов %llu, переподключений %llu, перезапусков чипа %llu\n",
         static_cast<unsigned long long>(s.moves), moveErr, s.maxCallUs, static_cast<unsigned long long>(s.crcDrops),
