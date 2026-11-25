@@ -34,6 +34,10 @@
 // останавливается: ждёт до S с новых отчётов, считает отказ и время восстановления и идёт дальше (нагрузка всё это
 // время продолжается). Не вернулся за S с - стоп, код 3. Код 2 - отказы были, но все восстановились.
 //
+// --stream [MS] (2026-11-25): физика потоком 0x73 / 0x74 (события 0x75, период MS, по умолчанию 1) вместо опроса 0x54 -
+// для сравнения «поток против опроса» по отказам. Опрос ступени при этом не действует: транспорт спрашивает 0x54 раз
+// в 250 мс (sequence, признак "жив"), столбец «поток/с» - событий 0x75 в секунду. Плата ответила FF - выход, код 1.
+//
 // ГЕЙМПАД НЕ ТРОГАТЬ. Окна нет: рядом запускать pad_probes\pad_probe_view.exe --rate 0 --notouch --dur S.
 // Steam закрыть (раскладка рабочего стола превращает A в Enter). Код выхода: 0 - все ступени пройдены, 3 - обрыв.
 //
@@ -208,6 +212,7 @@ int main(int argc, char** argv) {
     // S с подряд -> записать RELEASED в файл состояния и выйти (код 5) БЕЗ close(): плате не уходит ни одной команды,
     // Windows закрывает порт сам. Иначе программа держит COM7 Toolkit и его отчёт без снимка устройства («lease busy»).
     double releaseOnStall = 0.0;
+    int streamMs = 0;  // --stream [MS]
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--port" && i + 1 < argc) port = argv[++i];
@@ -216,12 +221,13 @@ int main(int argc, char** argv) {
         else if (a == "--from" && i + 1 < argc) from = argv[++i];
         else if (a == "--keep-going" && i + 1 < argc) keepGoing = std::atof(argv[++i]);
         else if (a == "--release-on-stall" && i + 1 < argc) releaseOnStall = std::atof(argv[++i]);
+        else if (a == "--stream") streamMs = (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') ? std::atoi(argv[++i]) : 1;
         else if (a == "--list") {
             for (const Step& s : kSteps) std::printf("%-11s %s\n", s.name, s.what);
             std::printf("p<N>[-c<M>] свободная ступень: опрос N/с (100..2000), круг стиком M команд/с (до 1000)\n");
             return 0;
         } else {
-            std::printf("pad_soak.exe [--port COM5] [--step S] [--steps a,b,c] [--from NAME] [--keep-going S] [--release-on-stall S] [--list]\n");
+            std::printf("pad_soak.exe [--port COM5] [--step S] [--steps a,b,c] [--from NAME] [--keep-going S] [--release-on-stall S] [--stream [MS]] [--list]\n");
             return 1;
         }
     }
@@ -261,6 +267,7 @@ int main(int argc, char** argv) {
     }
 
     makcu::GamepadRawTransport tx;
+    if (streamMs > 0) tx.setPhysicalSource(makcu::GamepadRawTransport::PhysicalSource::Stream, streamMs);
     std::string error;
     if (!tx.open(port, error)) {
         std::printf("[-] %s\n", error.c_str());
@@ -277,6 +284,15 @@ int main(int argc, char** argv) {
         }
         Sleep(1000);
         std::printf("[+] %s геймпад появился: %s\n", nowText().c_str(), tx.info().c_str());
+    }
+    if (streamMs > 0) {
+        const auto ss = tx.stats();
+        std::printf("[%c] --stream %d мс: поток 0x73/0x74 %s\n", ss.streamActive ? '+' : '-', streamMs,
+            ss.streamActive ? "включён; опрос ступеней не действует, 0x54 раз в 250 мс" : ss.streamUnsupported ? "НЕ ПОДДЕРЖИВАЕТСЯ прошивкой (FF)" : "не включился");
+        if (!ss.streamActive) {
+            tx.close();
+            return 1;
+        }
     }
     std::thread xi(xinputLoop);
     Sleep(500);
@@ -299,7 +315,7 @@ int main(int argc, char** argv) {
         std::printf("== %s %s: %s ==\n", nowText().c_str(), st.name.c_str(), st.what.c_str());
         int stepDrops = 0;
         double downMax = 0.0, downSince = -1.0;
-        tx.setPhysicalPollUs(st.pollUs);
+        tx.setPhysicalPollUs(streamMs > 0 ? 0.0 : st.pollUs);  // в потоке - авто (0x54 раз в 250 мс)
         tx.setCommandPeriodUs(st.cmdUs > 0 ? st.cmdUs : 1000.0);
         Sleep(300);
         tx.resetStats();
@@ -492,6 +508,8 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(s.lost - prev.lost), static_cast<unsigned long long>(s.skipped - prev.skipped), (s.stickCommands - prev.stickCommands) / 10.0,
                     static_cast<unsigned long long>(s.padCommands - prev.padCommands), static_cast<unsigned long long>(s.stickRejects - prev.stickRejects),
                     static_cast<unsigned long long>(s.repairs - prev.repairs));
+                if (streamMs > 0) std::printf("         поток: %.0f событий/с, недоступно %llu, %s\n", (s.streamEvents - prev.streamEvents) / 10.0,
+                    static_cast<unsigned long long>(s.streamUnavailable - prev.streamUnavailable), s.streamActive ? "вкл" : "ВЫКЛ");
                 xiPrev = xiNow;
                 prev = s;
                 nextReport += 10.0;

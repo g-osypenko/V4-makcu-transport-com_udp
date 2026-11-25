@@ -152,7 +152,7 @@ int main(int argc, char** argv) {
     {
         // Пресет под режим платы и интервал геймпада: при Off - модель АЦП геймпада, при Auto - каскады под интерполятор
         // платы; такт рендерера = период команд транспорта (не короче интервала геймпада).
-        renderer.setProfile(makcu::PadTextureRenderer::presetForTransport(tx.controllerKind(), tx.boardSmoothingOff(), periodUs, tx.padCadenceUs()));
+        renderer.setProfile(makcu::PadTextureRenderer::presetForTransport(tx.controllerKind(), tx.boardSmoothingOff(), periodUs, tx.padCadenceUs(), tx.padOutputIntervalUs()));
     }
     renderer.beginEvent(0x1234ABCDull, start.rx, start.ry);
     const double kPi = 3.14159265358979323846;

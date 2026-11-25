@@ -1,7 +1,16 @@
-// MAKCU: транспорт геймпада по COM (USB2, CH343, 4 Мбод) - эталон, ревизия 4 (2026-11-20).
+// MAKCU: транспорт геймпада по COM (USB2, CH343, 4 Мбод) - эталон, ревизия 5 (2026-11-25).
 //
 // Один заголовок, C++20, без зависимостей кроме WinAPI (SetupAPI для поиска порта).
 // Проверено на плате V4.122 с геймпадом GameSir в режиме XInput (kinds 0x82), interpolation = auto, буфер 8 мс.
+//
+// РЕВИЗИЯ 5: СМЕШИВАНИЕ ИНЖЕКТА С РУКОЙ (setStickMix, вопрос владельца 2026-11-19). Плата сама не смешивает (пока идут
+// команды, рука отрезана), поэтому транспорт по свежему снимку руки шлёт рука + w * (цель - рука) (Weighted) или
+// рука + добавка (Add). По умолчанию Replace - поведение ревизии 4 без изменений. Проверено 2026-11-25 (4122, pad_controls_test --mix 30): Weighted 0.5 -> 0.500, Add +6000 -> 6020.
+// Там же: ОТКЛОНЁННЫЕ КОНТРОЛЫ. 4122 отвечает FF на SET 0x40 с битом SELECT / START / GRIP / EXTRA (XInput-геймпад) и
+// отклоняет всю команду вместе со стиком; сверка до ревизии 5 повторяла её раз в 5 мс. Теперь такие биты после первого
+// отказа вырезаются из команд (controlRejected(), rejectedControls()).
+// Там же: ИНТЕРВАЛ КЛОНА. padOutputIntervalUs() - по частоте без инжекта (hidusbf 250: 4000 при cadence 1000); при Off
+// период команд по умолчанию = интервал клона (каждая команда - ровно один опрос клона; 4122: 5749 пакетов на 5750 команд).
 //
 // РЕВИЗИЯ 4: ЖИВУЧЕСТЬ ПРИ ОТКАЗАХ ПЛАТЫ И ГЕЙМПАДА (HANDOFF_GAMEPAD_COM.md, 9м). На 4133 безопасного темпа нет:
 // геймпад пропадает с платы (kinds 00, 0x54 -> FF) и сам встаёт за ~2 с, после первого отказа идёт буря. До ревизии 4
@@ -323,6 +332,7 @@ public:
         bool injecting = false;      // перехват правого стика сейчас активен
         int16_t sentRx = 0, sentRy = 0;
         double padCadenceUs = 0.0;   // интервал отчётов, объявленный геймпадом (cadence из 0x54); 0 - ещё не известен
+        double padOutputIntervalUs = 0.0;  // ревизия 5: действительный интервал клона (hidusbf 250 -> 4000 при cadence 1000)
         double padReportRate = 0.0;  // измеренная частота отчётов геймпада, в с (по sequence за ~0.5 с)
         double commandPeriodUs = 0.0, physicalPollUs = 0.0;  // действующие периоды
         // Поток физики 0x73 / 0x74 -> 0x75 (setPhysicalSource)
@@ -419,10 +429,30 @@ public:
     // ---- инжект правого стика ------------------------------------------------------------------
     // Задать цель правого стика (координаты платы, +Y ВНИЗ). Не блокируется: значение ложится в слот,
     // рабочий поток шлёт самое свежее раз в commandPeriodUs(). (0, 0) уходит как (0, -1) - центр, а не отпускание.
+    // В режиме StickMix::Add (setStickMix) (rx, ry) - добавка к руке, и (0, 0) значит «без добавки» (не центр).
     void setRightStick(int16_t rx, int16_t ry) {
-        if (rx == 0 && ry == 0) ry = -1;
+        if (rx == 0 && ry == 0 && mixMode_.load(std::memory_order_acquire) != StickMix::Add) ry = -1;
         slot_.store(pack(true, rx, ry), std::memory_order_release);
     }
+
+    // ---- смешивание инжекта с рукой (ревизия 5, 2026-11-25) --------------------------------------
+    // Вопрос владельца 2026-11-19: инжект без полной блокировки руки. Плата сама не смешивает: пока идут команды, выход =
+    // команда, рука не влияет (HANDOFF_GAMEPAD_COM.md §5, замер 4122 / Auto). Поэтому смешивает транспорт: на каждом
+    // такте команды берёт свежий снимок руки (0x54 / поток 0x75 - там только рука, инжект в нём не виден) и шлёт
+    //   Replace  (по умолчанию) - цель как есть, рука отрезана (как до ревизии 5);
+    //   Weighted - рука + w * (цель - рука), w = weight 0..1 (1 = Replace, 0 = только рука);
+    //   Add      - рука + (rx, ry) из setRightStick() (добавка, обрезка по краю шкалы), weight не участвует.
+    // Нет свежего снимка руки (геймпад молчит) - уходит цель как в Replace (в Add - сама добавка).
+    // Цена: пока перехват активен, рука доходит до игры через транспорт: + возраст снимка (до physicalPollUs(), 4 мс)
+    // + период команды (5 мс) + путь платы (4-6 мс при Off / Fixed, ~12 мс при Auto) вместо прямого прохода. После
+    // releaseRightStick() рука снова идёт напрямую. Режим можно менять на ходу. Проверено 2026-11-25 на 4122: рука в Windows с опозданием ~20 мс (Auto, клон 250 Гц).
+    enum class StickMix : uint8_t { Replace = 0, Weighted = 1, Add = 2 };
+    void setStickMix(StickMix mode, double weight = 1.0) {
+        mixWeight_.store(std::clamp(weight, 0.0, 1.0), std::memory_order_release);
+        mixMode_.store(mode, std::memory_order_release);
+    }
+    StickMix stickMix() const { return mixMode_.load(std::memory_order_acquire); }
+    double stickMixWeight() const { return mixWeight_.load(std::memory_order_acquire); }
     void aim(int16_t rx, int16_t ry) { setRightStick(rx, ry); }
 
     // Отпустить правый стик: zero-state handoff. Плата сама переводит выход к физическому положению
@@ -499,6 +529,16 @@ public:
         if (i < kPadControlCount) return (btnHigh_.load(std::memory_order_acquire) >> (i - 32)) & 1u;
         return false;
     }
+    // Ревизия 5 (2026-11-25): контрол, на который плата ответила FF (SET 0x40 отклонён целиком, вместе со стиком).
+    // 4122 + XInput-геймпад: SELECT 18, START 19, GRIP 21 / 22, EXTRA 23+ отклоняются; A/B/X/Y, крестовина, бамперы,
+    // триггеры, нажатия стиков проходят. Транспорт такие биты дальше не шлёт (иначе каждая команда со стиком
+    // отклонялась бы), setButton()/tap() для них ничего не дают. Узнаётся по первому отказу; сбрасывается при смене
+    // геймпада, возврате после отказа и переподключении. rejectedControls() - битовая маска (бит = id).
+    bool controlRejected(MakcuControlId id) const {
+        const auto i = static_cast<uint8_t>(id);
+        return i < 64 && ((rejectedBits_.load(std::memory_order_acquire) >> i) & 1ull);
+    }
+    uint64_t rejectedControls() const { return rejectedBits_.load(std::memory_order_acquire); }
     uint16_t triggerInjected(MakcuControlId id) const {
         return id == MakcuControlId::LeftTrigger ? lt_.load(std::memory_order_acquire) : id == MakcuControlId::RightTrigger ? rt_.load(std::memory_order_acquire) : 0;
     }
@@ -512,6 +552,13 @@ public:
     void setCommandPeriodUs(double us) { periodUs_.store(us > 0.0 ? std::max(us, 1000.0) : 0.0, std::memory_order_release); }
     double commandPeriodUs() const {
         const double p = periodUs_.load(std::memory_order_acquire);
+        if (p <= 0.0 && boardOff_.load(std::memory_order_acquire)) {
+            // Ревизия 5: при Off плата - прозрачная задержка, и каждая команда должна попасть ровно в один опрос клона.
+            // Клон медленный (hidusbf 250: интервал 4 мс) - команда раз в интервал клона (250/с, а не 200/с: иначе каждый
+            // 5-й пакет Windows повторял бы прошлый). Замер 2026-11-25 (4122): 5749 пакетов на 5750 команд.
+            const double out = padOutputIntervalUs();
+            if (out >= 2000.0) return out;
+        }
         const double mode = p > 0.0 ? p : (boardOff_.load(std::memory_order_acquire) ? kOffCommandPeriodUs : kDefaultCommandPeriodUs);
         return std::max(mode, padCadenceUs_.load(std::memory_order_acquire));
     }
@@ -528,7 +575,7 @@ public:
         return std::clamp(padCadenceUs_.load(std::memory_order_acquire), kDefaultPollUs, kMaxAutoPollUs);
     }
 
-    // ---- источник физики: опрос 0x54 или поток 0x73 / 0x74 (ревизия 3, 2026-11-17, НА ПЛАТЕ НЕ ПРОВЕРЕНО) ------
+    // ---- источник физики: опрос 0x54 или поток 0x73 / 0x74 (ревизия 3, 2026-11-17; по COM на 4122 включается (2026-11-25)) ------
     // Poll (по умолчанию) - как раньше: GET 0x54 раз в physicalPollUs(), транспорт 0x73 / 0x74 не трогает вовсе.
     // Stream - плата сама шлёт события 0x75 (kind 1 оси id 10-15, kind 2 кнопки; value u16 LE; только изменившиеся
     // значения, проверка раз в periodMs 1..1000) и physical() обновляется по ним; GET 0x54 остаётся раз в 250 мс ради
@@ -557,6 +604,21 @@ public:
     // setCommandPeriodUs(1e6 / padReportRate()).
     double padCadenceUs() const { return padCadenceUs_.load(std::memory_order_acquire); }
     double padReportRate() const { return padRate_.load(std::memory_order_acquire); }
+    // Ревизия 5 (2026-11-25): действительный интервал отчётов клона, мкс = max(cadence, 1 / частота без инжекта),
+    // округлённый до 125 мкс. С hidusbf 250 на клоне плата объявляет cadence 1 мс, а и плата, и Windows получают 250
+    // отчётов/с - тогда 4000. Частота без инжекта меряется в окнах по 0.5 с, где не было команд стика; до первого такого
+    // окна (и без геймпада) - cadence. Под инжектом плата получает вдвое меньше, эти окна не учитываются.
+    double padOutputIntervalUs() const {
+        const double cad = padCadenceUs_.load(std::memory_order_acquire), idle = padIdleRate_.load(std::memory_order_acquire);
+        if (idle <= 0.0) return cad;
+        // к ближайшему интервалу опроса 1 / 2 / 4 / 8 / 16 / 32 мс (в логарифме): 244/с -> 4000, а не 4125 мкс
+        const double us = 1e6 / idle;
+        double best = 1000.0;
+        for (double c = 1000.0; c <= 32000.0; c *= 2.0) {
+            if (std::fabs(std::log(us / c)) < std::fabs(std::log(us / best))) best = c;
+        }
+        return std::max(cad, best);
+    }
 
     // ---- живучесть (ревизия 4) ---------------------------------------------------------------------------
     // Геймпада нет по словам платы (DEVICE -> kinds 0 или 3 FF на 0x54 подряд): отказ 4133 (встаёт сам за ~2 с) или
@@ -687,6 +749,7 @@ public:
         s.sentRy = unpackY(sent);
         s.padCadenceUs = padCadenceUs();
         s.padReportRate = padReportRate();
+        s.padOutputIntervalUs = padOutputIntervalUs();
         s.commandPeriodUs = commandPeriodUs();
         s.physicalPollUs = physicalPollUs();
         s.streamWanted = wantStream_.load();
@@ -728,11 +791,11 @@ public:
         const Stats s = stats();
         char b[640];
         std::snprintf(b, sizeof(b),
-            "связь %s, геймпад %s (интервал %.0f мкс, отчётов %.0f/с; периоды: команд %.0f, опроса %.0f мкс) | "
+            "связь %s, геймпад %s (интервал %.0f мкс, клона %.0f мкс, отчётов %.0f/с; периоды: команд %.0f, опроса %.0f мкс) | "
             "0x54: запросов %llu, новых отчётов %llu, отказов FF %llu, без ответа %llu, пропущено отчётов %llu | "
             "стик: команд %llu (интервал %.0f/%.0f мкс), отпусканий %llu, команд кнопок %llu, отказов %llu, сверок %llu, починок %llu | "
             "такт опоздал до %.0f мкс | обрывов %llu, восстановлений %llu",
-            s.connected ? "есть" : "НЕТ", padKindName(s.controllerKind), s.padCadenceUs, s.padReportRate, s.commandPeriodUs, s.physicalPollUs,
+            s.connected ? "есть" : "НЕТ", padKindName(s.controllerKind), s.padCadenceUs, s.padOutputIntervalUs, s.padReportRate, s.commandPeriodUs, s.physicalPollUs,
             u(s.polls), u(s.newSamples), u(s.rejects), u(s.lost), u(s.skipped),
             u(s.stickCommands), s.cmdIntervalAvgUs, s.cmdIntervalMaxUs, u(s.releases), u(s.padCommands), u(s.stickRejects), u(s.verifies), u(s.repairs),
             s.tickLateMaxUs,
@@ -741,6 +804,16 @@ public:
         std::snprintf(b, sizeof(b), " | без повтора неизменной команды %llu | отказов геймпада %llu (последний %.1f с), зависаний %llu, бурь %llu%s%s%s", u(s.heldSkips),
             u(s.padDrops), s.lastPadDownMs / 1000.0, u(s.padStalls), u(s.storms), s.padAbsent ? ", СЕЙЧАС НЕТ ГЕЙМПАДА" : "", s.padStalled ? ", СЕЙЧАС ЗАВИС" : "", s.storm ? ", буря: опрос <= 100/с" : "");
         line += b;
+        if (const uint64_t rej = rejectedControls()) {
+            line += " | плата отклоняет контролы (FF), транспорт их не шлёт:";
+            for (int i = 0; i < 64; ++i) {
+                if ((rej >> i) & 1ull) line += " " + std::to_string(i);
+            }
+        }
+        if (const StickMix mix = stickMix(); mix != StickMix::Replace) {
+            std::snprintf(b, sizeof(b), mix == StickMix::Add ? " | смешивание с рукой: рука + добавка" : " | смешивание с рукой: рука + %.2f * (цель - рука)", stickMixWeight());
+            line += b;
+        }
         if (s.streamWanted || s.streamEvents) {
             std::snprintf(b, sizeof(b), " | поток 0x73/0x74: %s, событий %llu, недоступно %llu, включений %llu, неудач %llu",
                 s.streamActive ? "вкл" : (s.streamUnsupported ? "НЕ ПОДДЕРЖИВАЕТСЯ (FF)" : "выкл"), u(s.streamEvents), u(s.streamUnavailable),
@@ -1279,13 +1352,19 @@ private:
         physT_ = now;
         newSamples_.fetch_add(1, std::memory_order_relaxed);
         // Частота отчётов: прирост sequence за окно ~0.5 с (только рабочий поток, под physMutex_).
+        if (injecting_.load(std::memory_order_relaxed)) rateInjected_ = true;
         if (rateT0_ == 0 || v.sequence < rateSeq0_) {
             rateT0_ = now;
             rateSeq0_ = v.sequence;
+            rateInjected_ = false;
         } else if (const double w = detail::Qpc::toUs(now - rateT0_); w >= kRateWindowUs) {
-            padRate_.store(static_cast<double>(v.sequence - rateSeq0_) * 1e6 / w, std::memory_order_release);
+            const double rate = static_cast<double>(v.sequence - rateSeq0_) * 1e6 / w;
+            padRate_.store(rate, std::memory_order_release);
+            // Частота без инжекта (под командами плата получает от геймпада вдвое меньше): по ней - интервал клона.
+            if (!rateInjected_ && rate > 10.0) padIdleRate_.store(rate, std::memory_order_release);
             rateT0_ = now;
             rateSeq0_ = v.sequence;
+            rateInjected_ = false;
         }
     }
 
@@ -1300,9 +1379,32 @@ private:
         int64_t nextT = 0;
     };
 
+    static uint64_t stateBits(const PadState& s) {
+        uint32_t lo = 0, hi = 0;
+        std::memcpy(&lo, s.data(), 4);
+        std::memcpy(&hi, s.data() + 4, 4);
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    }
+    // Ревизия 5 (2026-11-25, 4122): плата отвечает FF на SET 0x40, если в нём есть контрол, которого она не принимает
+    // (у XInput-геймпада - SELECT 18, START 19, GRIP 21 / 22, EXTRA 23+), и отклоняет ВСЮ команду, вместе со стиком.
+    // Отказ при живом геймпаде, а в последнем отправленном состоянии есть биты, ни разу не подтверждённые сверкой, -
+    // эти биты запоминаются как отклонённые и дальше из команд вырезаются (controlRejected()). Сброс - при смене
+    // геймпада, возврате после отказа и переподключении платы.
+    void onStateRejected() {
+        stickRejects_.fetch_add(1, std::memory_order_relaxed);
+        if (padAbsent_.load(std::memory_order_relaxed) || kind_.load() == 0) return;
+        const uint64_t fresh = stateBits(lastState_) & ~acceptedBits_ & ~rejectedBits_.load(std::memory_order_relaxed);
+        if (fresh) rejectedBits_.fetch_or(fresh, std::memory_order_acq_rel);
+    }
+    void forgetControlMasks() {
+        acceptedBits_ = 0;
+        rejectedBits_.store(0, std::memory_order_release);
+    }
+
     void onStateReply(const uint8_t* st, Verify& v, int64_t now) {
         if (!v.pending) return;
         v.pending = false;
+        if (std::memcmp(st, v.expect.data(), v.expect.size()) == 0) acceptedBits_ |= stateBits(v.expect);
         if (std::memcmp(st, v.expect.data(), v.expect.size()) != 0) {
             // Команда потерялась (или на плате чужое состояние): повторить то, что должно быть сейчас.
             repairs_.fetch_add(1, std::memory_order_relaxed);
@@ -1341,6 +1443,7 @@ private:
             padAbsent_.store(false, std::memory_order_release);
             if (absentT_) lastPadDownMs_.store(detail::Qpc::toUs(now - absentT_) / 1000.0, std::memory_order_relaxed);
             resumeT_ = now + detail::Qpc::fromUs(kResumeSettleUs);
+            forgetControlMasks();
         }
     }
     // Действующий период опроса 0x54 с учётом отказа и бури.
@@ -1377,7 +1480,7 @@ private:
             } else if (f.op == kOpCtlState) {
                 if (f.pl.size() == 20) onStateReply(f.pl.data(), verify, now);
                 else if (f.pl.size() == 1 && f.pl[0] == 0xFF) {
-                    stickRejects_.fetch_add(1, std::memory_order_relaxed);
+                    onStateRejected();
                     verify.pending = false;
                 }
             } else if (f.op == kOpDevice && f.pl.size() == 1) {
@@ -1390,6 +1493,10 @@ private:
                         rateT0_ = 0;
                     }
                     onPadGone(now);
+                }
+                if (k != kind_.load()) {
+                    forgetControlMasks();  // другой геймпад - другой набор контролов
+                    padIdleRate_.store(0.0, std::memory_order_release);  // и, возможно, другой интервал клона
                 }
                 kind_ = k;
             } else if (f.op == kOpStreamEvent && f.pl.size() == 4) {
@@ -1450,6 +1557,7 @@ private:
                         reconnects_.fetch_add(1, std::memory_order_relaxed);
                         answered_.store(polls_.load());
                         verify = Verify{};
+                        forgetControlMasks();
                         lastCmdT = 0;
                         blendW = 0.0;
                         connected_ = true;
@@ -1538,7 +1646,9 @@ private:
             }
             // Кнопки и триггеры: вышедшие по времени tap() отпускаются, затем берётся текущее заданное состояние.
             if (anyTap_.load(std::memory_order_acquire)) expireTaps(now);
-            const uint32_t bl = btnLow_.load(std::memory_order_acquire), bh = btnHigh_.load(std::memory_order_acquire);
+            const uint64_t rej = rejectedBits_.load(std::memory_order_acquire);  // ревизия 5: контролы, которые плата отклоняет
+            const uint32_t bl = btnLow_.load(std::memory_order_acquire) & ~static_cast<uint32_t>(rej);
+            const uint32_t bh = btnHigh_.load(std::memory_order_acquire) & ~static_cast<uint32_t>(rej >> 32);
             const uint16_t lt = lt_.load(std::memory_order_acquire), rt = rt_.load(std::memory_order_acquire);
             const bool padActive = bl || bh || lt || rt;
             const bool padChanged = bl != sentBl || bh != sentBh || lt != sentLt || rt != sentRt;
@@ -1561,13 +1671,26 @@ private:
                     if (!wantActive && blendW <= 0.0) {
                         releaseNow = true;
                     } else {
-                        int ox = goalX, oy = goalY;
+                        // Смешивание с рукой (ревизия 5, setStickMix): mx, my - то, что ушло бы при полном весе входа.
+                        int mx = goalX, my = goalY;
+                        const StickMix mix = mixMode_.load(std::memory_order_acquire);
+                        if (mix == StickMix::Add) {
+                            mx = havePhys ? px + goalX : goalX;
+                            my = havePhys ? py + goalY : goalY;
+                        } else if (mix == StickMix::Weighted && havePhys) {
+                            const double w = mixWeight_.load(std::memory_order_acquire);
+                            mx = static_cast<int>(std::lround(px + (goalX - px) * w));
+                            my = static_cast<int>(std::lround(py + (goalY - py) * w));
+                        }
+                        mx = std::clamp(mx, -32768, 32767);
+                        my = std::clamp(my, -32768, 32767);
+                        int ox = mx, oy = my;
                         if (blendW < 1.0) {
                             const double s = blendW * blendW * (3.0 - 2.0 * blendW);
-                            ox = static_cast<int>(std::lround(px + (goalX - px) * s));
-                            oy = static_cast<int>(std::lround(py + (goalY - py) * s));
-                            if (ox == 0 && oy == 0) oy = -1;  // (0, 0) было бы отпусканием
+                            ox = static_cast<int>(std::lround(px + (mx - px) * s));
+                            oy = static_cast<int>(std::lround(py + (my - py) * s));
                         }
+                        if (ox == 0 && oy == 0) oy = -1;  // (0, 0) было бы отпусканием
                         outX = static_cast<int16_t>(std::clamp(ox, -32768, 32767));
                         outY = static_cast<int16_t>(std::clamp(oy, -32768, 32767));
                         stickCmd = sendNow = true;  // кнопки и триггеры едут в этой же команде
@@ -1727,12 +1850,18 @@ private:
     std::atomic<bool> connected_{false};
 
     std::atomic<uint64_t> slot_{0};  // запрошенная цель (pack)
+    std::atomic<StickMix> mixMode_{StickMix::Replace};  // ревизия 5: смешивание с рукой
+    std::atomic<double> mixWeight_{1.0};
+    std::atomic<uint64_t> rejectedBits_{0};  // ревизия 5: контролы, на которые плата ответила FF (бит = id)
+    uint64_t acceptedBits_ = 0;              //   и подтверждённые сверкой GET 0x40 (только рабочий поток)
     std::atomic<uint64_t> sent_{0};  // что сейчас задано на плате (pack)
     std::atomic<bool> injecting_{false};
     std::atomic<double> periodUs_{0.0};  // 0 - по настройкам платы (commandPeriodUs())
     std::atomic<double> pollUs_{0.0};  // период GET 0x54 (setPhysicalPollUs); 0 - по интервалу геймпада (physicalPollUs())
     std::atomic<double> padCadenceUs_{0.0};  // cadence из 0x54, мкс
     std::atomic<double> padRate_{0.0};       // измеренная частота отчётов геймпада, в с
+    std::atomic<double> padIdleRate_{0.0};   // она же в окне без инжекта (ревизия 5: интервал клона, hidusbf)
+    bool rateInjected_ = false;              // в текущем окне замера был инжект
     int64_t rateT0_ = 0;                     // начало окна замера частоты (под physMutex_)
     uint32_t rateSeq0_ = 0;
     std::atomic<uint64_t> releaseSeq_{0}, releaseDone_{0};

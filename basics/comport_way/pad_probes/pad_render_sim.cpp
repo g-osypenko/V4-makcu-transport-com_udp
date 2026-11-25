@@ -3,7 +3,18 @@
 // При Off плата - чистая задержка (HANDOFF_GAMEPAD_COM.md, 9б): Windows получает ровно то, что выдал рендерер.
 // Поэтому текстуру можно считать прямо по выходу PadTextureRenderer::step() и сравнивать с записью живой руки.
 //
-//   pad_render_sim.exe PREFIX FROM_S LEN_S [--seeds N] [--auto] [--dump FILE] [имя=значение ...]
+//   pad_render_sim.exe PREFIX FROM_S LEN_S [--seeds N] [--auto] [--dump FILE] [--period US] [--src xinput] [имя=значение ...]
+//
+// --period US (2026-11-25, геймпад 250 Гц): шаг записи и такт рендерера, мкс (по умолчанию 1000). Пресет -
+// presetForTransport(0x80, Off, US, US): модель АЦП под такт. Сглаживание цели - гаусс СКО 20 мс в любых тактах.
+// --src xinput: живая рука - PREFIX_xinput.csv (то, что видит Windows; Y пересчитывается в координаты платы).
+// --decim K: рендерер шагает внутри по presetOff() с тактом period/K (цель - линейно между отсчётами), наружу -
+// последний из K отсчётов. Гипотеза 2026-11-25: поток 250 Гц под hidusbf = каждый 4-й отчёт 1000-Гц геймпада.
+// --pair A (вместе с --decim K): выход - не каждый K-й внутренний такт, а пары: внутреннее время отсчётов идёт шагами
+// A, 2K - A, A, 2K - A ... (A = 1, K = 4: +1 мс, +7 мс). Так приходят отчёты донгла GameSir на плату под hidusbf 250
+// (usb_time: 8, 56, 8, 56 x125 мкс), и клон отдаёт их Windows по одному раз в 4 мс.
+// --slowclone: пресет presetOffSlowClone(0x80, period, 1000) как есть (правки имя=значение - поверх).
+// С hidusbf 250 это обязательно: снимки 0x54 приходят на плату парами, а Windows получает ровно 250 пакетов/с.
 //
 // PREFIX_board.csv - запись pad_probe_record (снимки 0x54 живого стика: t_us, rx, ry; строка на отчёт, 1 мс).
 // Участок [FROM, FROM + LEN): его сглаживание (гаусс, СКО 20 мс) - цель; сам участок - "живая рука".
@@ -95,7 +106,10 @@ int main(int argc, char** argv) {
     const double from = std::atof(argv[2]), len = std::atof(argv[3]);
     int seeds = 5;
     bool autoMode = false;
-    std::string dump;
+    std::string dump, src = "board";
+    double periodUs = 1000.0;
+    int decim = 1, pair = 0;
+    bool slowClone = false;
     makcu::PadRendererProfile prof = makcu::PadTextureRenderer::presetOff(0x80);
     std::vector<std::pair<std::string, double>> sets;
     for (int i = 4; i < argc; ++i) {
@@ -103,6 +117,11 @@ int main(int argc, char** argv) {
         if (a == "--seeds" && i + 1 < argc) seeds = std::atoi(argv[++i]);
         else if (a == "--auto") autoMode = true;
         else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
+        else if (a == "--period" && i + 1 < argc) periodUs = std::atof(argv[++i]);
+        else if (a == "--src" && i + 1 < argc) src = argv[++i];
+        else if (a == "--decim" && i + 1 < argc) decim = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--pair" && i + 1 < argc) pair = std::atoi(argv[++i]);
+        else if (a == "--slowclone") slowClone = true;
         else if (a.find('=') != std::string::npos) sets.emplace_back(a.substr(0, a.find('=')), std::atof(a.substr(a.find('=') + 1).c_str()));
         else {
             std::printf("непонятный аргумент %s\n", a.c_str());
@@ -110,6 +129,13 @@ int main(int argc, char** argv) {
         }
     }
     if (autoMode) prof = makcu::PadTextureRenderer::presetFor(0x80);
+    else if (slowClone) prof = makcu::PadTextureRenderer::presetOffSlowClone(0x80, periodUs, 1000.0);
+    else if (decim > 1) {
+        prof = makcu::PadTextureRenderer::presetForTransport(0x80, true, periodUs / decim, periodUs / decim);
+        prof.sub_steps = static_cast<uint8_t>(decim);
+        prof.pair_steps = static_cast<uint8_t>(pair);
+    }
+    else if (periodUs != 1000.0) prof = makcu::PadTextureRenderer::presetForTransport(0x80, true, periodUs, periodUs);
     for (const auto& s : sets) {
         if (!makcu::PadTextureRenderer::setField(prof, s.first, s.second)) {
             std::printf("нет поля профиля %s\n", s.first.c_str());
@@ -118,12 +144,15 @@ int main(int argc, char** argv) {
     }
     prof.finalize();
     std::vector<double> bx, by;
-    if (!loadRange(prefix + "_board.csv", from, len, bx, by)) {
-        std::printf("не прочитан %s_board.csv\n", prefix.c_str());
+    if (!loadRange(prefix + "_" + src + ".csv", from, len, bx, by)) {
+        std::printf("не прочитан %s_%s.csv\n", prefix.c_str(), src.c_str());
         return 1;
     }
+    if (src == "xinput")
+        for (double& v : by) v = -v - 1.0;  // XInput: +Y вверх -> плата: +Y вниз
     const size_t n = bx.size();
-    const std::vector<double> sx = gauss(bx, 20.0), sy = gauss(by, 20.0);
+    const double sigma = 20000.0 / periodUs;  // 20 мс в тактах
+    const std::vector<double> sx = gauss(bx, sigma), sy = gauss(by, sigma);
     std::vector<int16_t> lx(n), ly(n), cx(n), cy(n);
     for (size_t i = 0; i < n; ++i) {
         lx[i] = static_cast<int16_t>(bx[i]);
@@ -140,18 +169,18 @@ int main(int argc, char** argv) {
         r.setProfile(prof);
         r.beginEvent(0xC0FFEEull + static_cast<uint64_t>(s) * 7919ull, static_cast<int16_t>(std::lround(sx[0])), static_cast<int16_t>(std::lround(sy[0])));
         std::vector<int16_t> ox(n), oy(n);
-        for (size_t i = 0; i < n; ++i) r.step(sx[i], sy[i], ox[i], oy[i]);
+        for (size_t i = 0; i < n; ++i) r.step(sx[i], sy[i], ox[i], oy[i]);  // --decim / --pair - внутри рендерера (sub_steps / pair_steps)
         const auto w = PadTexture19::windows(ox.data(), oy.data(), n);
         rend.insert(rend.end(), w.begin(), w.end());
         if (s == 0) {
             double best = 1e18;
-            for (int lag = 0; lag <= 20; ++lag) {
+            for (int lag = 0; lag <= static_cast<int>(20000.0 / periodUs); ++lag) {
                 double acc = 0.0;
                 size_t cnt = 0;
                 for (size_t i = 100 + static_cast<size_t>(lag); i < n; ++i, ++cnt) acc += std::hypot(ox[i] - sx[i - static_cast<size_t>(lag)], oy[i] - sy[i - static_cast<size_t>(lag)]);
                 if (cnt && acc / static_cast<double>(cnt) < best) {
                     best = acc / static_cast<double>(cnt);
-                    lagBest = lag;
+                    lagBest = lag * periodUs / 1000.0;
                 }
             }
             errBest = best;

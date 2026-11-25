@@ -1,4 +1,9 @@
-// MAKCU: PadTextureRenderer - рендерер аппаратной текстуры стика геймпада. Ревизия 4 (2026-11-17).
+// MAKCU: PadTextureRenderer - рендерер аппаратной текстуры стика геймпада. Ревизия 5 (2026-11-25).
+//
+// РЕВИЗИЯ 5: геймпад 250 Гц (hidusbf) при сглаживании платы Off - presetOffSlowClone() (модель геймпада внутри по 1 мс,
+// выходы парами внутреннего времени, покой ровно в центре); на плате W1 4.23 против 7.70 у гладкой кривой (README §5.1).
+// presetForTransport(..., tx.padOutputIntervalUs()) выбирает его сам. Новые поля rest_radius, sub_steps, pair_steps по
+// умолчанию выключены: старые пресеты дают побитно прежний выход.
 //
 // РЕВИЗИЯ 4: presetForTransport(kind, boardOff, tx.commandPeriodUs(), tx.padCadenceUs()) - пресет под режим платы и
 // под интервал геймпада (125 / 250 / 500 / 1000 Гц): такт = период команд, модель АЦП подгоняется под такт.
@@ -104,6 +109,17 @@ struct PadRendererProfile {
     float outer_knee = 0.97f;           // с какой доли радиуса начинается мягкое ограничение
     float adc_hysteresis_lsb = 0.1f;    // гистерезис компаратора, в шагах сетки
     float zoh_jitter = 0.05f;           // дрожание фазы выборки, доля такта
+    // Покой (2026-11-25, модель АЦП / Off): цель ближе rest_radius к центру - на выходе ровно центр (0, -1), как у
+    // GameSir, у которого отпущенный стик даёт ровно (0, 0) в Windows (rec250: 2360 пакетов покоя, все - точный ноль).
+    // 0 - выключено (до ревизии 5 рендерера поведение не менялось).
+    float rest_radius = 0.0f;
+    // Внутренние такты (2026-11-25, геймпад быстрее выхода: GameSir 1000 Гц, клон опрашивается 250 Гц через hidusbf).
+    // sub_steps K > 1: один step() = K внутренних тактов модели (tick_hz - частота ВНУТРЕННЕГО такта), наружу - последний.
+    // pair_steps A (0 < A < 2K): внутреннее время выходов идёт парами A, 2K - A (под hidusbf 250 отчёты донгла приходят
+    // на плату парами 1 мс / 7 мс, и Windows видит их по одному раз в 4 мс; лучшее совпадение в симуляторе - A = 2).
+    // Цель внутри шага - линейно от прошлой внутренней цели; на нечётном выходе она доходит до доли A / K пути к новой.
+    uint8_t sub_steps = 1;
+    uint8_t pair_steps = 0;
 
     // Производные коэффициенты (finalize()): Q14 и Q16.
     int32_t a1[2] = {0, 0}, a2[2] = {0, 0};        // AR(2): z = a1*z1 - a2*z2 + e
@@ -244,7 +260,11 @@ public:
     // Просто поставить prof.tick_hz нельзя: presetOff() держит adc_period_ticks = 2 под такт 1 мс, и при такте 8 мс
     // модель брала бы выборку раз в 16 мс с серединой. На геймпадах медленнее 1000 Гц НЕ ПРОВЕРЕНО; опережение
     // presetFor() (kappa_lead под цикл интерполятора 2 мс при Auto) при такте длиннее 2 мс - тоже.
-    static PadRendererProfile presetForTransport(uint8_t controllerKind, bool boardOff, double commandPeriodUs, double padCadenceUs = 0.0) {
+    // cloneIntervalUs (2026-11-25, tx.padOutputIntervalUs()): если при Off клон медленнее геймпада (hidusbf 250: 4000 при
+    // cadence 1000) - presetOffSlowClone(kind, cloneIntervalUs, padCadenceUs). 0 - как раньше.
+    static PadRendererProfile presetForTransport(uint8_t controllerKind, bool boardOff, double commandPeriodUs, double padCadenceUs = 0.0,
+                                                 double cloneIntervalUs = 0.0) {
+        if (boardOff && padCadenceUs > 0.0 && cloneIntervalUs >= 2.0 * padCadenceUs) return presetOffSlowClone(controllerKind, cloneIntervalUs, padCadenceUs);
         PadRendererProfile pr = boardOff ? presetOff(controllerKind) : presetFor(controllerKind);
         const double period = std::max(250.0, commandPeriodUs);
         pr.tick_hz = static_cast<float>(1e6 / period);
@@ -256,6 +276,29 @@ public:
                 pr.regime.adc_midpoint = false;
                 pr.regime.adc_stale_start = 0.0f;
             }
+        }
+        pr.finalize();
+        return pr;
+    }
+
+    // Пресет под медленный клон (2026-11-25): сглаживание платы Off, геймпад шлёт раз в padIntervalUs (GameSir 1000 Гц),
+    // а Windows опрашивает клон раз в clonePeriodUs (hidusbf 250 -> 4000). Модель геймпада идёт внутри на его частоте
+    // (presetOff), наружу - один отсчёт на команду; команды транспорта надо слать раз в clonePeriodUs
+    // (setCommandPeriodUs(4000)). Подобрано в pad_render_sim на записи pad_probes/data/rec250 (рука, 250 Гц, XInput):
+    // сумма W1 до руки 4.23 (наводка 4.79 / 3.82, круг 4.07) против 6.64 у гладкой кривой и 8.21 у presetForTransport
+    // (Off, такт 4 мс). Что дало выигрыш: пары выходов (pair_steps 2: Windows видит отчёты донгла, пришедшие парами
+    // 1 мс / 7 мс - приращения чередуются, delta_ac_lag1 руки 0.46-0.80), покой ровно в центре (rest_radius 800),
+    // более мелкая сетка (raw_lsb 20 вместо 101; почему на 250 Гц мельче - не выяснено) и гистерезис 0.25.
+    // Одна запись, три фрагмента по 8-11.5 с: на второй записи не проверено, на плате не проверено.
+    static PadRendererProfile presetOffSlowClone(uint8_t controllerKind, double clonePeriodUs = 4000.0, double padIntervalUs = 1000.0) {
+        PadRendererProfile pr = presetForTransport(controllerKind, true, padIntervalUs, padIntervalUs);
+        const long k = std::clamp(std::lround(clonePeriodUs / std::max(250.0, padIntervalUs)), 1L, 64L);
+        pr.sub_steps = static_cast<uint8_t>(k);
+        pr.pair_steps = k >= 2 ? static_cast<uint8_t>(k / 2) : 0;  // при K = 4 - 2
+        if (pr.regime.raw_lsb > 0.0f) {
+            pr.regime.raw_lsb = 20.0f;
+            pr.adc_hysteresis_lsb = 0.25f;
+            pr.rest_radius = 800.0f;
         }
         pr.finalize();
         return pr;
@@ -409,8 +452,8 @@ public:
             p.tremor_hz, p.tremor_bw_hz, p.tremor_rms, p.tremor_rms_per_speed, p.tremor_rms_max);
         std::fprintf(f, "resonance_hz=%g\nresonance_bw_hz=%g\nresonance_rms=%g\nresonance_rms_per_speed=%g\nresonance_rms_max=%g\n", p.resonance_hz, p.resonance_bw_hz,
             p.resonance_rms, p.resonance_rms_per_speed, p.resonance_rms_max);
-        std::fprintf(f, "lateral_suppress=%g\ncross_axis=%g\nouter_radius=%g\nouter_knee=%g\nadc_hysteresis_lsb=%g\nzoh_jitter=%g\n", p.lateral_suppress, p.cross_axis,
-            p.outer_radius, p.outer_knee, p.adc_hysteresis_lsb, p.zoh_jitter);
+        std::fprintf(f, "lateral_suppress=%g\ncross_axis=%g\nouter_radius=%g\nouter_knee=%g\nadc_hysteresis_lsb=%g\nzoh_jitter=%g\nrest_radius=%g\nsub_steps=%u\npair_steps=%u\n",
+            p.lateral_suppress, p.cross_axis, p.outer_radius, p.outer_knee, p.adc_hysteresis_lsb, p.zoh_jitter, p.rest_radius, p.sub_steps, p.pair_steps);
         std::fprintf(f, "raw_lsb=%g\nraw_cal_dip=%g\nraw_cal_rho=%g\nraw_rim_push=%g\nadc_period_ticks=%u\nadc_midpoint=%d\nadc_stale_start=%g\nadc_stale_len=%g\n",
             g.raw_lsb, g.raw_cal_dip, g.raw_cal_rho, g.raw_rim_push, g.adc_period_ticks, g.adc_midpoint ? 1 : 0, g.adc_stale_start, g.adc_stale_len);
         std::fclose(f);
@@ -477,6 +520,9 @@ public:
         else if (k == "outer_knee") p.outer_knee = static_cast<float>(v);
         else if (k == "adc_hysteresis_lsb") p.adc_hysteresis_lsb = static_cast<float>(v);
         else if (k == "zoh_jitter") p.zoh_jitter = static_cast<float>(v);
+        else if (k == "rest_radius") p.rest_radius = static_cast<float>(v);
+        else if (k == "sub_steps") p.sub_steps = static_cast<uint8_t>(std::clamp(v, 1.0, 64.0));
+        else if (k == "pair_steps") p.pair_steps = static_cast<uint8_t>(std::clamp(v, 0.0, 127.0));
         else return false;
         return true;
     }
@@ -490,6 +536,9 @@ public:
         const int64_t ix = static_cast<int64_t>(initRx) << 16, iy = static_cast<int64_t>(initRy) << 16;
         prevT_[0] = initT_[0] = u_[0] = ix;
         prevT_[1] = initT_[1] = u_[1] = iy;
+        callNo_ = 0;
+        innerT_[0] = lastCallT_[0] = initRx;
+        innerT_[1] = lastCallT_[1] = initRy;
         for (auto& z : z_) z = 0;
         dir_[0] = 16384;
         dir_[1] = 0;
@@ -517,6 +566,36 @@ public:
 
     // Один такт (раз на команду плате). Вход - гладкая цель в координатах платы, выход - отсчёт для setRightStick().
     void step(double targetRx, double targetRy, int16_t& outRx, int16_t& outRy) {
+        const int K = ev_.sub_steps, A = ev_.pair_steps;
+        if (K <= 1) {
+            stepTick(targetRx, targetRy, outRx, outRy);
+            return;
+        }
+        // Внутренние такты (sub_steps / pair_steps): сколько тактов на этот выход и куда к его концу доходит цель.
+        int count = K;
+        double ex = targetRx, ey = targetRy;
+        if (A > 0 && A < 2 * K) {
+            if (callNo_ == 0) count = 1;
+            else if (callNo_ & 1) {
+                count = A;
+                ex = lastCallT_[0] + (targetRx - lastCallT_[0]) * A / K;
+                ey = lastCallT_[1] + (targetRy - lastCallT_[1]) * A / K;
+            } else count = 2 * K - A;
+        }
+        const double sx = callNo_ == 0 ? ex : innerT_[0], sy = callNo_ == 0 ? ey : innerT_[1];
+        for (int k = 1; k <= count; ++k) {
+            const double f = static_cast<double>(k) / count;
+            stepTick(sx + (ex - sx) * f, sy + (ey - sy) * f, outRx, outRy);
+        }
+        innerT_[0] = ex;
+        innerT_[1] = ey;
+        lastCallT_[0] = targetRx;
+        lastCallT_[1] = targetRy;
+        ++callNo_;
+    }
+
+    // Один такт модели (tick_hz). Снаружи - step().
+    void stepTick(double targetRx, double targetRy, int16_t& outRx, int16_t& outRy) {
         const PadRendererProfile& p = ev_;
         int64_t t[2] = {toQ16(targetRx), toQ16(targetRy)};
         const int64_t v[2] = {t[0] - prevT_[0], t[1] - prevT_[1]};
@@ -592,8 +671,12 @@ public:
             }
             double cx = 0.0, cy = 0.0;
             calForward(p, uo[0], uo[1], cx, cy);
-            const int o[2] = {static_cast<int>(std::clamp<long long>(std::llround(cx), -32768, 32767)),
+            int o[2] = {static_cast<int>(std::clamp<long long>(std::llround(cx), -32768, 32767)),
                 static_cast<int>(std::clamp<long long>(std::llround(cy), -32768, 32767))};
+            if (p.rest_radius > 0.0f && targetRx * targetRx + targetRy * targetRy <= static_cast<double>(p.rest_radius) * p.rest_radius) {
+                o[0] = 0;
+                o[1] = -1;  // центр под управлением программы ((0, 0) было бы отпусканием)
+            }
             held_[0] = dPrev_[0] = o[0];
             held_[1] = dPrev_[1] = o[1];
             outRx = static_cast<int16_t>(o[0]);
@@ -771,6 +854,8 @@ private:
     bool active_ = false;
     uint64_t rng_ = 0;
     int64_t prevT_[2] = {0, 0}, initT_[2] = {0, 0}, u_[2] = {0, 0};
+    uint64_t callNo_ = 0;                                         // внутренние такты (sub_steps): номер выхода
+    double innerT_[2] = {0.0, 0.0}, lastCallT_[2] = {0.0, 0.0};  //   внутренняя цель и цель прошлого выхода
     std::array<int64_t, 8> z_{};  // [резонатор][вдоль/поперёк][z1, z2]
     int32_t dir_[2] = {16384, 0};
     int64_t level_[2] = {0, 0};

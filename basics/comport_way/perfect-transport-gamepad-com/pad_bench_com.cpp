@@ -196,6 +196,10 @@ int main(int argc, char** argv) {
     int bufferMs = -1;      // --buffer MS: буфер сглаживания платы (setSmoothingBuffer), вместе с --set-smoothing
     bool mid2 = false;      // --mid2: рендерер "АЦП раз в команду, середину ставит плата" (опыт Fixed + буфер 2 мс)
     bool ramp = false;      // --ramp: раздел 6, пила стиком и приращения пакетов Windows (как плата делит шаг команды)
+    // --cadence US (2026-11-25): действительный интервал отчётов геймпада для пресета рендерера. С hidusbf 250 на клоне
+    // плата всё равно объявляет cadence 1 мс, а Windows получает пакет раз в 4 мс - тогда --cadence 4000. 0 - cadence платы.
+    double cadenceUs = 0.0;
+    bool slowClone = false;  // --slowclone: presetOffSlowClone (Off, клон медленнее геймпада: hidusbf 250)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool more = i + 1 < argc;
@@ -220,6 +224,8 @@ int main(int argc, char** argv) {
         else if (a == "--buffer" && more) bufferMs = std::atoi(argv[++i]);
         else if (a == "--mid2") mid2 = true;
         else if (a == "--ramp") ramp = true;
+        else if (a == "--cadence" && more) cadenceUs = std::atof(argv[++i]);
+        else if (a == "--slowclone") slowClone = true;
         else if (a == "--off") {
             // сглаживание платы Off: период команд 1 мс, без опережения, рендерер - presetOff (модель АЦП геймпада)
             off = true;
@@ -228,7 +234,7 @@ int main(int argc, char** argv) {
         } else {
             std::printf("pad_bench_com.exe [--port COM5] [--live PREFIX [--from S] [--len S]] [--out PREFIX] [--no-latency] [--off] [--period US] [--kappa K]\n"
                         "                  [--blend IN_MS,OUT_MS] [--set-smoothing off|fixed|auto [--buffer MS] [--keep]] [--buttons | --hold]\n"
-                        "                  [--poll US] [--ramp] [--mid2]\n");
+                        "                  [--poll US] [--ramp] [--mid2] [--cadence US] [--slowclone]\n");
             return 2;
         }
     }
@@ -580,8 +586,15 @@ int main(int argc, char** argv) {
             }
             const auto liveFeat = PadTexture19::windows(liveX.data(), liveY.data(), liveX.size());
 
-            makcu::PadRendererProfile full =
-                (off || mid2) ? makcu::PadTextureRenderer::presetOff(tx.controllerKind()) : makcu::PadTextureRenderer::presetFor(tx.controllerKind());
+            // При Off (без --mid2) - пресет под такт команд и действительный интервал геймпада (2026-11-25): до этого брался
+            // presetOff() (АЦП раз в 2 такта по 1 мс) и только менялся tick_hz - на такте 4 мс АЦП брал выборку раз в 8 мс.
+            const double cad = cadenceUs > 0 ? cadenceUs : tx.padCadenceUs();
+            makcu::PadRendererProfile full = (off && slowClone) ? makcu::PadTextureRenderer::presetOffSlowClone(tx.controllerKind(), periodUs, cad)
+                                             : (off && !mid2) ? makcu::PadTextureRenderer::presetForTransport(tx.controllerKind(), true, periodUs, cad)
+                                             : mid2         ? makcu::PadTextureRenderer::presetOff(tx.controllerKind())
+                                                            : makcu::PadTextureRenderer::presetFor(tx.controllerKind());
+            std::printf("   рендерер: %s, такт %.0f мкс, интервал геймпада %.0f мкс\n", (off && slowClone) ? "presetOffSlowClone" : (off && !mid2) ? "presetForTransport(Off)" : mid2 ? "presetOff (--mid2)" : "presetFor (Auto)",
+                periodUs, cad);
             if (mid2) {
                 // Опыт "Fixed + буфер 2 мс": команда раз в 2 мс несёт выборку АЦП, промежуточный отчёт (середину) должна
                 // поставить плата. Поэтому АЦП берёт выборку на каждом такте рендерера и середину сам не выдаёт.
@@ -595,7 +608,7 @@ int main(int argc, char** argv) {
             leadOnly.resonance_rms = leadOnly.resonance_rms_per_speed = leadOnly.resonance_rms_max = 0.0f;
             leadOnly.cross_axis = 0.0f;
             if (kappa >= 0) full.kappa_lead = leadOnly.kappa_lead = static_cast<float>(kappa);
-            full.tick_hz = leadOnly.tick_hz = static_cast<float>(1e6 / periodUs);  // такт рендерера = период команд
+            if (!slowClone) full.tick_hz = leadOnly.tick_hz = static_cast<float>(1e6 / periodUs);  // такт рендерера = период команд (у slowclone такт внутренний)
             leadOnly.finalize();
             full.finalize();
             // Четвёртый вариант - запись руки как есть (снимки 0x54 живого стика на сетке 1 мс, без сглаживания и без
@@ -665,7 +678,7 @@ int main(int argc, char** argv) {
                 // слежение: сдвиг с наименьшей средней ошибкой против цели (в координатах платы: Y = -Yw - 1)
                 double best = 1e18;
                 std::vector<double> errs;
-                for (int lag = 0; lag <= 80; ++lag) {
+                for (int lag = 0; lag <= 240; ++lag) {
                     double acc = 0.0;
                     size_t cnt = 0;
                     std::vector<double> e;
