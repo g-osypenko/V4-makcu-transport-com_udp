@@ -58,3 +58,12 @@ ladder; `--keep-going`, `--release-on-stall`, `--stream [MS]`), `pad_controls_te
 With the owner's hand: `pad_controls_test --hand`, `--mix`, `--reconnect`. Stream over COM under motion and long runs;
 injection at the old heavy rates with hidusbf + same-day control without it; texture / renderer at 200 commands/s;
 hand-opposition weight; watchdog and hand-yield at Off; real 125/250/500 Hz controllers and other models.
+
+## Revision 6 (2026-11-28): right-stick tuning as in MAKCU Toolkit
+
+`setStickTuning(StickTuning)` writes strength, inertia, micro, limit, magnitude / angle variance, curve (enabled,
+center deadzone, anti-deadzone, change deadband, 3 middle points) of the right stick and the common timing variance;
+`kKeep` (-1) leaves a field as on the board. Same write path as `setSmoothing` (no SAVE), `close()` restores the
+controller section; a legacy shared profile (profile_count < 4) is split into 4 channels first, like the SDK
+`behavior()`. Layout from mak-suite `python/makxd/settings.py`. Checked on 4126 with `example_pad.exe --tune`
+(write 13 ms, restored exactly after close). What these fields do to injected motion is not measured.

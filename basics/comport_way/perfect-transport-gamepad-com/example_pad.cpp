@@ -7,6 +7,9 @@
 //                                                без рендерера. ГЕЙМПАД НЕ ТРОГАТЬ. Окна нет.
 //   --smoothing off|fixed|auto                   к любому режиму: поставить сглаживание платы кодом (setSmoothing,
 //                                                APPLY без SAVE). При выходе возвращается прежнее; --keep - оставить.
+//   example_pad.exe [--port COM5] --tune         ревизия 6: настройки правого стика (setStickTuning) - прочитать, записать
+//                                                пробный набор, перечитать, закрыть (close() возвращает), открыть заново и
+//                                                сверить с исходным. Код 0 - всё сошлось, 3 - нет. Геймпад не трогать.
 //   --stream [MS]                                к любому режиму: физика потоком 0x73 / 0x74 (события 0x75, период MS,
 //                                                по умолчанию 1) вместо опроса 0x54 (setPhysicalSource). НА ПЛАТЕ НЕ
 //                                                ПРОВЕРЕНО; первый запуск - --check --stream, затем --buttons 20 --stream.
@@ -41,6 +44,26 @@ const char* controlName(int id) {
     return extra;
 }
 
+using Tuning = makcu::GamepadRawTransport::StickTuning;
+
+std::string tuningText(const Tuning& t) {
+    char b[400];
+    const std::string st = t.strength == Tuning::kStrengthUnset ? "не задана" : std::to_string(t.strength);
+    std::snprintf(b, sizeof(b), "разброс времени %d, strength %s, inertia %d, micro %d, limit %d, разброс силы %d, угла %d, кривая %d "
+        "(зона %d, анти %d, deadband %d, точки %d/%d %d/%d %d/%d)", t.timingVariance, st.c_str(), t.inertia, t.micro, t.limit,
+        t.magnitudeVariance, t.angleVariance, t.curveEnabled, t.centerDeadzone, t.antiDeadzone, t.changeDeadband, t.curveIn[0], t.curveOut[0],
+        t.curveIn[1], t.curveOut[1], t.curveIn[2], t.curveOut[2]);
+    return b;
+}
+
+bool sameTuning(const Tuning& a, const Tuning& b) {
+    bool ok = a.timingVariance == b.timingVariance && a.strength == b.strength && a.inertia == b.inertia && a.micro == b.micro && a.limit == b.limit &&
+              a.magnitudeVariance == b.magnitudeVariance && a.angleVariance == b.angleVariance && a.curveEnabled == b.curveEnabled &&
+              a.centerDeadzone == b.centerDeadzone && a.antiDeadzone == b.antiDeadzone && a.changeDeadband == b.changeDeadband;
+    for (int k = 0; k < 3; ++k) ok = ok && a.curveIn[k] == b.curveIn[k] && a.curveOut[k] == b.curveOut[k];
+    return ok;
+}
+
 void printPhysical(const makcu::PadPhysical& p) {
     std::printf("    физика: кнопки %08X %08X | LT %u RT %u | левый стик %d, %d | правый стик %d, %d (Y вниз)\n", p.digitalLow, p.digitalHigh, p.lt, p.rt,
         p.lx, p.ly, p.rx, p.ry);
@@ -55,7 +78,7 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::string port;
-    bool check = false, plain = false, keep = false;
+    bool check = false, plain = false, keep = false, tune = false;
     int smoothing = -1;  // --smoothing: 0 Off, 1 Fixed, 2 Auto; -1 - не трогать
     double buttonsSec = 0.0;
     int streamMs = 0;  // --stream [MS]: физика потоком 0x73 / 0x74 вместо опроса 0x54 (0 - опрос)
@@ -65,6 +88,7 @@ int main(int argc, char** argv) {
         if (a == "--port" && more) port = argv[++i];
         else if (a == "--stream") streamMs = (more && std::isdigit(static_cast<unsigned char>(argv[i + 1][0]))) ? std::atoi(argv[++i]) : 1;
         else if (a == "--check") check = true;
+        else if (a == "--tune") tune = true;
         else if (a == "--plain") plain = true;
         else if (a == "--buttons" && more) buttonsSec = std::atof(argv[++i]);
         else if (a == "--smoothing" && more) {
@@ -73,7 +97,7 @@ int main(int argc, char** argv) {
         } else if (a == "--keep") keep = true;
         else smoothing = -2;
         if (smoothing == -2) {
-            std::printf("example_pad.exe [--port COM5] [--check | --buttons S | --plain] [--smoothing off|fixed|auto [--keep]] [--stream [MS]]\n");
+            std::printf("example_pad.exe [--port COM5] [--check | --tune | --buttons S | --plain] [--smoothing off|fixed|auto [--keep]] [--stream [MS]]\n");
             return 2;
         }
     }
@@ -122,6 +146,65 @@ int main(int argc, char** argv) {
     if (check) {
         tx.close();
         return 0;
+    }
+
+    if (tune) {
+        // Ревизия 6: запись настроек правого стика и возврат в close().
+        const Tuning before = tx.stickTuning();
+        const int profiles0 = tx.boardProfileCount();
+        const makcu::PadSettings s0 = tx.settings();
+        std::printf("    было: профилей %d; %s\n", profiles0, tuningText(before).c_str());
+        Tuning w;
+        w.timingVariance = 2;
+        w.strength = 40;
+        w.inertia = 12;
+        w.micro = 7;
+        w.limit = 90;
+        w.magnitudeVariance = 3;
+        w.angleVariance = 4;
+        w.curveEnabled = 1;
+        w.centerDeadzone = 5;
+        w.antiDeadzone = 6;
+        w.changeDeadband = 2;
+        w.curveIn[0] = 20; w.curveOut[0] = 15;
+        w.curveIn[1] = 50; w.curveOut[1] = 50;
+        w.curveIn[2] = 80; w.curveOut[2] = 85;
+        const int64_t t0 = Q::now();
+        const bool ok = tx.setStickTuning(w, 3000);
+        const double ms = Q::toUs(Q::now() - t0) / 1000.0;
+        const Tuning after = tx.stickTuning();
+        const makcu::PadSettings s1 = tx.settings();
+        const bool set = ok && sameTuning(after, w);
+        std::printf("[%c] записано за %.0f мс (setStickTuning %s): профилей %d; %s\n", set ? '+' : '-', ms, ok ? "true" : "false", tx.boardProfileCount(),
+            tuningText(after).c_str());
+        const bool interpSame = s1.interpolation == s0.interpolation && s1.bufferMs == s0.bufferMs;
+        std::printf("[%c] интерполяция и буфер не тронуты: %u / %u мс\n", interpSame ? '+' : '-', s1.interpolation, s1.bufferMs);
+        // повтор того же - записей быть не должно
+        const uint64_t writes = tx.stats().settingsWrites;
+        tx.setStickTuning(w, 3000);
+        const bool idem = tx.stats().settingsWrites == writes;
+        std::printf("[%c] повтор того же набора записей не делает\n", idem ? '+' : '-');
+        // неверная кривая отклоняется целиком
+        Tuning bad;
+        bad.curveIn[0] = 60;  // вход 60 > 50 - вход не растёт
+        const bool badOk = tx.setStickTuning(bad, 3000);
+        const bool badSafe = !badOk && sameTuning(tx.stickTuning(), w);
+        std::printf("[%c] неверная кривая отклонена, на плате прежнее: %s\n", badSafe ? '+' : '-', badOk ? "НЕТ, приняла" : "да");
+        tx.close();
+        const bool restoreOk = !tx.smoothingRestoreFailed();
+        std::printf("[%c] close(): возврат %s\n", restoreOk ? '+' : '-', restoreOk ? "подтверждён" : "НЕ УДАЛСЯ");
+        makcu::GamepadRawTransport tx2;
+        if (!tx2.open(port, error)) {
+            std::printf("[-] повторное открытие: %s\n", error.c_str());
+            return 3;
+        }
+        const Tuning back = tx2.stickTuning();
+        const bool same = sameTuning(back, before) && tx2.boardProfileCount() == profiles0;
+        std::printf("[%c] после переоткрытия: профилей %d; %s\n", same ? '+' : '-', tx2.boardProfileCount(), tuningText(back).c_str());
+        tx2.close();
+        const bool all = set && interpSame && idem && badSafe && restoreOk && same;
+        std::printf("%s\n", all ? "ИТОГ --tune: всё сошлось" : "ИТОГ --tune: ЕСТЬ РАСХОЖДЕНИЯ");
+        return all ? 0 : 3;
     }
 
     if (buttonsSec > 0) {

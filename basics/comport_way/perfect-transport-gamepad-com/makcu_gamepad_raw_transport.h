@@ -1,7 +1,16 @@
-// MAKCU: транспорт геймпада по COM (USB2, CH343, 4 Мбод) - эталон, ревизия 5 (2026-11-25).
+// MAKCU: транспорт геймпада по COM (USB2, CH343, 4 Мбод) - эталон, ревизия 6 (2026-11-28).
 //
 // Один заголовок, C++20, без зависимостей кроме WinAPI (SetupAPI для поиска порта).
 // Проверено на плате V4.122 с геймпадом GameSir в режиме XInput (kinds 0x82), interpolation = auto, буфер 8 мс.
+//
+// РЕВИЗИЯ 6: НАСТРОЙКИ ПРАВОГО СТИКА КАК В TOOLKIT (setStickTuning, просьба владельца 2026-11-28: продублировать
+// настройки Toolkit в программе). Strength, inertia, micro, limit, разброс силы и угла, кривая (вкл., мёртвая зона,
+// анти-мёртвая зона, change deadband, 3 средние точки) правого стика и общий разброс времени пишутся той же записью
+// 0x3E / 0x1D, что и интерполяция (BEGIN / WRITE / APPLY, БЕЗ SAVE), и close() возвращает прежнее. Раскладка образа - по
+// SDK mak-suite (python/makxd/settings.py: ControllerSettings / ControllerBehavior / ControllerCurve). Если на плате
+// старый общий профиль (profile_count < 4: один профиль на стики и триггеры), транспорт сначала раскладывает его на 4
+// независимых канала тем же способом, что SDK behavior() ("без потерь"), чтобы правка не задела левый стик и триггеры.
+// stickTuning() - что стоит на плате сейчас. Что эти поля делают с инжектом, документация не говорит: не измерено.
 //
 // РЕВИЗИЯ 5: СМЕШИВАНИЕ ИНЖЕКТА С РУКОЙ (setStickMix, вопрос владельца 2026-11-19). Плата сама не смешивает (пока идут
 // команды, рука отрезана), поэтому транспорт по свежему снимку руки шлёт рука + w * (цель - рука) (Weighted) или
@@ -57,8 +66,9 @@
 //     физическому стику. Без этого стик остаётся зажатым на последнем значении НАВСЕГДА (до следующего open());
 //   - чтение всего физического геймпада: physical() - снимок GET 0x54 CONTROLLER_PHYSICAL (55 контролов, триггеры,
 //     оба стика, sequence, usb_timestamp, dt, cadence), buttonDown(), pressCount();
-//   - чтение настроек обработки (0x3E, запись 0x1D, INFO и READ): settings(). Записывает только по просьбе
-//     вызывающего и только одно поле - интерполяцию (setSmoothing); без вызова setSmoothing() ничего не пишет;
+//   - чтение настроек обработки (0x3E, запись 0x1D, INFO и READ): settings(), stickTuning(). Записывает только по
+//     просьбе вызывающего: интерполяцию и буфер (setSmoothing) и настройки правого стика (setStickTuning, ревизия 6);
+//     без этих вызовов ничего не пишет;
 //   - чистый старт и выход: open() и close() шлют SET 0x40 с нулями и проверяют GET 0x40;
 //   - сверка: раз в 250 мс и после каждого отпускания GET 0x40 сравнивается с отправленным, расхождение чинится;
 //   - переподключение: ошибка ввода-вывода или молчание платы 750 мс - порт закрывается, ищется заново, после
@@ -402,12 +412,33 @@ public:
             // отказов, pad_probes/data/drop_dongle2_info_t10.txt). 2026-11-19 (4133) геймпад отвалился перед close(), и
             // плата осталась в Fixed / 2 мс. Поэтому ждать до 4 с: 4133 сама возвращает геймпад за ~1.5 с.
             restoreFailed_ = false;
+            // Ревизия 6: настройки стика - тоже до 4 с; раздел "контроллер" целиком к прочитанному до первой записи,
+            // кроме интерполяции и буфера (их возвращает следующий шаг или оставляет keepSmoothingOnClose).
+            if (haveTuningRestore_ && !keepSmoothing_.load() && connected_.load() && handle_ != INVALID_HANDLE_VALUE && !ioError_.load()) {
+                bool ok = false;
+                const int64_t until = detail::Qpc::now() + detail::Qpc::fromUs(4e6);
+                const auto back = [this](std::array<uint8_t, 400>& img) {
+                    bool changed = false;
+                    for (size_t i = 0; i < kCtlSectionBytes; ++i) {
+                        if (i >= 4 && i < 12) continue;  // интерполяция и буфер
+                        if (img[i] != tuningRestore_[i]) {
+                            img[i] = tuningRestore_[i];
+                            changed = true;
+                        }
+                    }
+                    return changed ? 1 : 0;
+                };
+                while (!(ok = writeImage(back)) && !ioError_.load() && detail::Qpc::now() < until) Sleep(200);
+                if (ok) readSettings();
+                restoreFailed_ = !ok;
+            }
+            haveTuningRestore_ = false;
             if (haveRestore_ && !keepSmoothing_.load() && connected_.load() && handle_ != INVALID_HANDLE_VALUE && !ioError_.load()) {
                 bool ok = false;
                 const int64_t until = detail::Qpc::now() + detail::Qpc::fromUs(4e6);
                 while (!(ok = writeSmoothing(restoreInterp_, restoreBuffer_)) && !ioError_.load() && detail::Qpc::now() < until) Sleep(200);
                 if (ok) readSettings();
-                restoreFailed_ = !ok;
+                restoreFailed_ = restoreFailed_ || !ok;
             }
             haveRestore_ = false;
             // Поток физики, если транспорт его включал: выключить (mode 0), чтобы плата не слала события в закрытый порт.
@@ -672,9 +703,10 @@ public:
         }
         return false;
     }
+    // keep = true: close() оставляет на плате и сглаживание, и настройки стика (setStickTuning) как заданы.
     void keepSmoothingOnClose(bool keep) { keepSmoothing_.store(keep, std::memory_order_release); }
-    // После close(): true - сглаживание меняли, но вернуть прежнее не удалось (геймпад не вернулся за 4 с, связь
-    // потеряна). На плате осталось заданное значение до перезагрузки платы, Toolkit или следующего setSmoothing().
+    // После close(): true - сглаживание или настройки стика (ревизия 6) меняли, но вернуть прежнее не удалось (геймпад
+    // не вернулся за 4 с, связь потеряна). На плате осталось заданное до перезагрузки платы, Toolkit или новой записи.
     bool smoothingRestoreFailed() const { return restoreFailed_; }
     // Буфер сглаживания платы, мс (1..64; u32 по смещению 8 образа настроек): пишется той же записью, что и
     // интерполяция, тоже без SAVE, и тоже возвращается в close(). Звать ДО setSmoothing() или open(): само по себе
@@ -682,6 +714,58 @@ public:
     // Добавлено 2026-11-15 для опыта "Fixed + буфер 2 мс" (HANDOFF_GAMEPAD_COM.md, 9з); смысл буфера не документирован.
     void setSmoothingBuffer(int ms) { wantBuffer_.store(ms < 0 ? -1 : std::clamp(ms, 1, 64), std::memory_order_release); }
     bool boardSmoothingOff() const { return boardOff_.load(std::memory_order_acquire); }
+
+    // ---- настройки правого стика как в Toolkit (ревизия 6, 2026-11-28) -------------------------------------------
+    // Поле kKeep - не трогать (остаётся, что на плате). Проценты 0..100, зоны кривой 0..50 (как в DEVICE_SETTINGS.md).
+    // strength: kStrengthUnset - "не задана" (так стоит на плате с профилем Linear). curveIn / curveOut - средние точки
+    // кривой (25 / 50 / 75 % у линейной); крайние всегда (0, 0) и (100, 100); вход строго растёт, выход не убывает -
+    // иначе запись отклоняется целиком. Пишется только раздел "контроллер" (байты 0..371 образа).
+    struct StickTuning {
+        static constexpr int kKeep = -1;
+        static constexpr int kStrengthUnset = -2;
+        int timingVariance = kKeep;                       // %, общий для всего контроллера (флаги @0, биты 22..28)
+        int strength = kKeep;                             // %, behaviors[0] @+5 (15 = не задана, иначе 128 | %)
+        int inertia = kKeep, micro = kKeep, limit = kKeep;          // %, флаги behaviors[0] @+0, биты 1 / 8 / 15
+        int magnitudeVariance = kKeep, angleVariance = kKeep;       // %, @+6 / @+7
+        int curveEnabled = kKeep;                         // 0 / 1, флаги behaviors[0], бит 23
+        int centerDeadzone = kKeep, antiDeadzone = kKeep, changeDeadband = kKeep;  // %, 0..50, curves[0] @+32
+        int curveIn[3] = {kKeep, kKeep, kKeep}, curveOut[3] = {kKeep, kKeep, kKeep};  // средние точки curves[0]
+        bool behaviorFields() const {
+            return strength != kKeep || inertia >= 0 || micro >= 0 || limit >= 0 || magnitudeVariance >= 0 || angleVariance >= 0 || curveEnabled >= 0 ||
+                   centerDeadzone >= 0 || antiDeadzone >= 0 || changeDeadband >= 0 || curveIn[0] >= 0 || curveIn[1] >= 0 || curveIn[2] >= 0 ||
+                   curveOut[0] >= 0 || curveOut[1] >= 0 || curveOut[2] >= 0;
+        }
+        bool any() const { return timingVariance >= 0 || behaviorFields(); }
+    };
+    // Задать (можно до open() - применится при открытии; и из любого потока). Помнится: после переподключения платы и
+    // появления геймпада ставится заново. waitMs - сколько ждать результата; false - не применилось (геймпада нет,
+    // плата отказала, точки кривой неверны). StickTuning{} (всё kKeep) - больше ничего не держать (уже записанное
+    // остаётся до close()). close() возвращает раздел к значению до первой записи, если не keepSmoothingOnClose(true).
+    bool setStickTuning(const StickTuning& t, int waitMs = 1000) {
+        {
+            std::lock_guard<std::mutex> lock(tuningMutex_);
+            wantTuning_ = t;
+        }
+        if (!worker_.joinable()) return true;
+        const uint64_t want = tuningSeq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const int64_t deadline = detail::Qpc::now() + detail::Qpc::fromUs(std::max(waitMs, 1) * 1000.0);
+        while (detail::Qpc::now() < deadline) {
+            if (tuningDone_.load(std::memory_order_acquire) >= want) return tuningOk_.load(std::memory_order_acquire);
+            Sleep(1);
+        }
+        return false;
+    }
+    StickTuning stickTuningWanted() const {
+        std::lock_guard<std::mutex> lock(tuningMutex_);
+        return wantTuning_;
+    }
+    // Что стоит на плате (последнее чтение образа: open(), после записи, при появлении геймпада). Поля, которых нет
+    // (правого стика нет в образе), - kKeep. boardProfileCount(): 1..4, < 4 - старый общий профиль; 0 - не прочитано.
+    StickTuning stickTuning() const {
+        std::lock_guard<std::mutex> lock(physMutex_);
+        return boardTuning_;
+    }
+    int boardProfileCount() const { return boardProfiles_.load(std::memory_order_acquire); }
     // Сколько тактов команд цели прошло: отправленные команды плюс такты, на которых неизменную команду не повторяли
     // (ревизия 4). По нему вызывающие считают время (commandCount() * commandPeriodUs()): если бы считались только
     // отправки, при неподвижной цели часы вызывающего вставали бы до повтора раз в 250 мс. Отправки - Stats::stickCommands.
@@ -1049,27 +1133,20 @@ private:
     static bool settingsReply(const std::optional<std::vector<uint8_t>>& r, uint8_t op, size_t size) {
         return r && r->size() == size && (*r)[0] == 0x1D && (*r)[1] == op && (*r)[2] == 0;
     }
-    // Записать интерполяцию (u32 по смещению 4 образа) и применить вживую. Остальные 396 байт уходят такими, какими
-    // прочитаны. Порядок по DEVICE_SETTINGS.md: BEGIN (ревизия, раздел 1) -> токен; WRITE все 400 байт по порядку;
-    // APPLY. Ошибка на любом шаге - DISCARD. SAVE не шлётся. Вызывать только из потока, владеющего портом.
-    // true - APPLY подтверждён или значение уже такое; после вызова нужен readSettings() для сверки.
-    // interp и bufferMs: отрицательное - поле не трогать (буфер - u32 по смещению 8).
-    bool writeSmoothing(int interp, int bufferMs) {
+    // Записать образ настроек и применить вживую. edit(img) правит прочитанный образ и отвечает: 1 - изменил, 0 - менять
+    // нечего (запись не нужна, true), -1 - править нельзя (false). Остальные байты уходят такими, какими прочитаны.
+    // Порядок по DEVICE_SETTINGS.md: BEGIN (ревизия, раздел 1) -> токен; WRITE все 400 байт по порядку; APPLY. Ошибка на
+    // любом шаге - DISCARD. SAVE не шлётся. Вызывать только из потока, владеющего портом. После - readSettings() для сверки.
+    // До ревизии 6 это был writeSmoothing() целиком; порядок обмена не изменился.
+    template <class Edit>
+    bool writeImage(Edit&& edit) {
         std::array<uint8_t, 400> img{};
         uint32_t rev = 0;
         uint8_t sections = 0;
         if (!readImage(img, rev, sections) || !(sections & 1u)) return false;
-        const bool sameInterp = interp < 0 || le32(&img[4]) == static_cast<uint32_t>(interp);
-        const bool sameBuffer = bufferMs < 0 || le32(&img[8]) == static_cast<uint32_t>(bufferMs);
-        if (sameInterp && sameBuffer) return true;
-        if (interp >= 0) {
-            img[4] = static_cast<uint8_t>(interp);
-            img[5] = img[6] = img[7] = 0;
-        }
-        if (bufferMs >= 0) {
-            img[8] = static_cast<uint8_t>(bufferMs);
-            img[9] = img[10] = img[11] = 0;
-        }
+        const int e = edit(img);
+        if (e < 0) return false;
+        if (e == 0) return true;
         const uint8_t bg[7] = {0x1D, 0x02, static_cast<uint8_t>(rev), static_cast<uint8_t>(rev >> 8), static_cast<uint8_t>(rev >> 16), static_cast<uint8_t>(rev >> 24), 0x01};
         auto b = ask(kOpConnection, bg, sizeof(bg), 300000.0);
         if (!settingsReply(b, 0x02, 7)) return false;
@@ -1094,6 +1171,153 @@ private:
         settingsWrites_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    // Записать интерполяцию (u32 по смещению 4 образа) и буфер (u32 по смещению 8): отрицательное - поле не трогать.
+    // true - APPLY подтверждён или значение уже такое.
+    bool writeSmoothing(int interp, int bufferMs) {
+        return writeImage([&](std::array<uint8_t, 400>& img) {
+            const bool sameInterp = interp < 0 || le32(&img[4]) == static_cast<uint32_t>(interp);
+            const bool sameBuffer = bufferMs < 0 || le32(&img[8]) == static_cast<uint32_t>(bufferMs);
+            if (sameInterp && sameBuffer) return 0;
+            if (interp >= 0) {
+                img[4] = static_cast<uint8_t>(interp);
+                img[5] = img[6] = img[7] = 0;
+            }
+            if (bufferMs >= 0) {
+                img[8] = static_cast<uint8_t>(bufferMs);
+                img[9] = img[10] = img[11] = 0;
+            }
+            return 1;
+        });
+    }
+
+    // ---- настройки правого стика (ревизия 6) -----------------------------------------------------------------
+    // Раскладка раздела "контроллер" (SDK mak-suite python/makxd/settings.py): @0 флаги (бит 0 - общая кривая,
+    // 1 / 8 / 15 - старые силы по 7 бит, 22..28 - разброс времени), @4 интерполяция, @8 буфер, @12 выбранный профиль,
+    // @16 число профилей, @20 + 88*i behaviors[i] (правый стик, левый стик, левый триггер, правый триггер):
+    // +0 флаги (бит 0 есть, 1..7 inertia, 8..14 micro, 15..21 limit, 22 advanced, 23 кривая), +4 длина имени,
+    // +5 strength (15 - не задана, иначе 128 | %), +6 разброс силы, +7 угла, +8 имя 24, +32 + 14*k curves[k]:
+    // мёртвая зона, анти-мёртвая, deadband, 5 (число точек), 5 пар (вход, выход).
+    static constexpr size_t kCtlSectionBytes = 372;
+    static constexpr size_t kBehaviorBytes = 88;
+    static uint8_t* behaviorAt(std::array<uint8_t, 400>& img, int i) { return &img[20 + kBehaviorBytes * static_cast<size_t>(i)]; }
+    static void put32(uint8_t* p, uint32_t v) {
+        p[0] = static_cast<uint8_t>(v);
+        p[1] = static_cast<uint8_t>(v >> 8);
+        p[2] = static_cast<uint8_t>(v >> 16);
+        p[3] = static_cast<uint8_t>(v >> 24);
+    }
+    // Старый общий профиль -> 4 независимых канала, как ControllerSettings.behavior() в SDK: канал i берёт свой профиль,
+    // если он есть, иначе копию профиля 0 (правый триггер - копию левого); кривая канала i - кривая i профиля 0;
+    // не заданная сила - старая сила канала из общих флагов; общая "кривая вкл." переходит в профиль. false - профиля 0 нет.
+    static bool promoteProfiles(std::array<uint8_t, 400>& img) {
+        if (le32(&img[16]) >= 4) return true;
+        std::array<uint8_t, kBehaviorBytes> orig{};
+        std::memcpy(orig.data(), behaviorAt(img, 0), kBehaviorBytes);
+        if (!(le32(orig.data()) & 1u)) return false;
+        const uint32_t g = le32(&img[0]);
+        const uint8_t legacy[3] = {static_cast<uint8_t>((g >> 1) & 127), static_cast<uint8_t>((g >> 8) & 127), static_cast<uint8_t>((g >> 15) & 127)};
+        std::array<std::array<uint8_t, kBehaviorBytes>, 4> out{};
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t* own = behaviorAt(img, i);
+            if (le32(own) & 1u) std::memcpy(out[i].data(), own, kBehaviorBytes);
+            else if (i == 3) out[i] = out[2];
+            else out[i] = orig;
+            std::memcpy(out[i].data() + 32 + 14 * i, orig.data() + 32 + 14 * i, 14);
+            if (out[i][5] == 15) out[i][5] = static_cast<uint8_t>(128 | legacy[std::min(i, 2)]);
+            if (g & 1u) put32(out[i].data(), le32(out[i].data()) | (1u << 23));
+        }
+        for (int i = 0; i < 4; ++i) std::memcpy(behaviorAt(img, i), out[i].data(), kBehaviorBytes);
+        put32(&img[12], 0);
+        put32(&img[16], 4);
+        return true;
+    }
+    // Разобрать раздел в StickTuning (поля правого стика; нет профиля - kKeep).
+    static StickTuning parseTuning(const std::array<uint8_t, 400>& img) {
+        StickTuning t;
+        t.timingVariance = static_cast<int>((le32(&img[0]) >> 22) & 127);
+        const uint8_t* b = &img[20];
+        const uint32_t f = le32(b);
+        if (!(f & 1u)) return t;
+        t.inertia = static_cast<int>((f >> 1) & 127);
+        t.micro = static_cast<int>((f >> 8) & 127);
+        t.limit = static_cast<int>((f >> 15) & 127);
+        t.curveEnabled = static_cast<int>((f >> 23) & 1u);
+        t.strength = b[5] == 15 ? StickTuning::kStrengthUnset : (b[5] & 127);
+        t.magnitudeVariance = b[6];
+        t.angleVariance = b[7];
+        const uint8_t* c = b + 32;
+        t.centerDeadzone = c[0];
+        t.antiDeadzone = c[1];
+        t.changeDeadband = c[2];
+        for (int k = 0; k < 3; ++k) {
+            t.curveIn[k] = c[6 + 2 * k];
+            t.curveOut[k] = c[7 + 2 * k];
+        }
+        return t;
+    }
+    // Совпадает ли то, что на плате, с заданным (поля kKeep не сравниваются).
+    static bool tuningMatches(const StickTuning& board, const StickTuning& want) {
+        const auto eq = [](int w, int b) { return w == StickTuning::kKeep || w == b; };
+        bool ok = eq(want.timingVariance, board.timingVariance) && eq(want.strength, board.strength) && eq(want.inertia, board.inertia) &&
+                  eq(want.micro, board.micro) && eq(want.limit, board.limit) && eq(want.magnitudeVariance, board.magnitudeVariance) &&
+                  eq(want.angleVariance, board.angleVariance) && eq(want.curveEnabled, board.curveEnabled) &&
+                  eq(want.centerDeadzone, board.centerDeadzone) && eq(want.antiDeadzone, board.antiDeadzone) &&
+                  eq(want.changeDeadband, board.changeDeadband);
+        for (int k = 0; k < 3; ++k) ok = ok && eq(want.curveIn[k], board.curveIn[k]) && eq(want.curveOut[k], board.curveOut[k]);
+        return ok;
+    }
+    // Вписать заданное в образ: 1 - изменено, 0 - уже так, -1 - нельзя (нет профиля, точки кривой неверны).
+    static int applyTuning(std::array<uint8_t, 400>& img, const StickTuning& w) {
+        if (tuningMatches(parseTuning(img), w)) return 0;
+        const auto pct = [](int v, int hi) { return static_cast<uint32_t>(std::clamp(v, 0, hi)); };
+        if (w.timingVariance >= 0) put32(&img[0], (le32(&img[0]) & ~(127u << 22)) | (pct(w.timingVariance, 100) << 22));
+        if (w.behaviorFields()) {
+            if (!promoteProfiles(img)) return -1;
+            uint8_t* b = behaviorAt(img, 0);
+            uint32_t f = le32(b);
+            if (w.inertia >= 0) f = (f & ~(127u << 1)) | (pct(w.inertia, 100) << 1);
+            if (w.micro >= 0) f = (f & ~(127u << 8)) | (pct(w.micro, 100) << 8);
+            if (w.limit >= 0) f = (f & ~(127u << 15)) | (pct(w.limit, 100) << 15);
+            if (w.curveEnabled >= 0) f = (f & ~(1u << 23)) | ((w.curveEnabled ? 1u : 0u) << 23);
+            put32(b, f);
+            if (w.strength == StickTuning::kStrengthUnset) b[5] = 15;
+            else if (w.strength >= 0) b[5] = static_cast<uint8_t>(128 | pct(w.strength, 100));
+            if (w.magnitudeVariance >= 0) b[6] = static_cast<uint8_t>(pct(w.magnitudeVariance, 100));
+            if (w.angleVariance >= 0) b[7] = static_cast<uint8_t>(pct(w.angleVariance, 100));
+            uint8_t* c = b + 32;
+            if (w.centerDeadzone >= 0) c[0] = static_cast<uint8_t>(pct(w.centerDeadzone, 50));
+            if (w.antiDeadzone >= 0) c[1] = static_cast<uint8_t>(pct(w.antiDeadzone, 50));
+            if (w.changeDeadband >= 0) c[2] = static_cast<uint8_t>(pct(w.changeDeadband, 50));
+            for (int k = 0; k < 3; ++k) {
+                if (w.curveIn[k] >= 0) c[6 + 2 * k] = static_cast<uint8_t>(pct(w.curveIn[k], 100));
+                if (w.curveOut[k] >= 0) c[7 + 2 * k] = static_cast<uint8_t>(pct(w.curveOut[k], 100));
+            }
+            // кривая: 5 точек, (0, 0) ... (100, 100), вход строго растёт, выход не убывает (SDK ControllerCurve._encode)
+            if (c[3] != 5 || c[4] != 0 || c[5] != 0 || c[12] != 100 || c[13] != 100) return -1;
+            for (int k = 1; k < 5; ++k)
+                if (c[4 + 2 * k] <= c[2 + 2 * k] || c[5 + 2 * k] < c[3 + 2 * k]) return -1;
+        }
+        return 1;
+    }
+    // Привести настройки стика к заданным setStickTuning(). Вызывается там же, где enforceSmoothing().
+    // Образ до первой изменившей записи запоминается для close().
+    bool enforceTuning() {
+        const StickTuning want = stickTuningWanted();
+        if (!want.any()) return true;
+        if (tuningMatches(stickTuning(), want)) return true;
+        const bool ok = writeImage([&](std::array<uint8_t, 400>& img) {
+            const std::array<uint8_t, 400> before = img;
+            const int e = applyTuning(img, want);
+            if (e > 0 && !haveTuningRestore_) {
+                haveTuningRestore_ = true;
+                tuningRestore_ = before;
+            }
+            return e;
+        });
+        readSettings();
+        return ok && tuningMatches(stickTuning(), want);
+    }
+
     // Привести интерполяцию платы к заданной setSmoothing(). Вызывается после readSettings() при открытии,
     // переподключении, появлении геймпада и по запросу. true - менять не просили или на плате уже нужное значение.
     bool enforceSmoothing() {
@@ -1124,6 +1348,7 @@ private:
             uint8_t sections = 0;
             const bool ok = readImage(img, rev, sections);
             if (ok) {
+                lastImage_ = img;  // ревизия 6: разбор настроек стика (только поток, владеющий портом)
                 const uint32_t flags = le32(&img[0]);
                 s.valid = true;
                 s.revision = rev;
@@ -1147,8 +1372,10 @@ private:
             }
         }
         boardOff_.store(s.valid && s.interpolation == 0, std::memory_order_release);
+        if (s.valid) boardProfiles_.store(static_cast<int>(le32(&lastImage_[16])), std::memory_order_release);
         std::lock_guard<std::mutex> lock(physMutex_);
         settings_ = s;
+        if (s.valid) boardTuning_ = parseTuning(lastImage_);
     }
     // Строка info(): порт, прошивка, геймпад, интерполяция (и кто её поставил), буфер, снят ли перехват.
     void updateInfo(bool clean) {
@@ -1187,6 +1414,7 @@ private:
         if (auto r = ask(kOpFirmware, nullptr, 0, 100000.0, 4)) firmware_ = le32(r->data());
         readSettings();
         enforceSmoothing();  // если вызывающий просил setSmoothing(): нет геймпада - применится, когда он появится
+        enforceTuning();     // ревизия 6: то же для setStickTuning()
         streamOn_ = false;   // после переподключения поток выключен (документация); включить заново, если просили
         enforceStream();
         const bool clean = clearBoardState();
@@ -1518,6 +1746,7 @@ private:
         uint64_t tickNo = 0, lastCmdTick = 0;
         uint64_t releaseSeen = releaseSeq_.load();
         uint64_t interpSeen = interpSeq_.load();
+        uint64_t tuningSeen = tuningSeq_.load();
         uint64_t streamSeen = streamSeq_.load();  // open() уже применил поток в connect()
         int64_t nextStreamCheckT = 0;
         double blendW = 0.0;        // вес цели в плавном входе и выходе, 0..1
@@ -1578,6 +1807,7 @@ private:
             if (kindAppeared) {
                 readSettings();  // редкий синхронный обмен: геймпад только что появился
                 enforceSmoothing();
+                enforceTuning();
                 if (wantStream_.load(std::memory_order_acquire)) enforceStream();
                 updateInfo(true);
                 answered_.store(polls_.load());
@@ -1598,6 +1828,15 @@ private:
                 interpOk_.store(enforceSmoothing(), std::memory_order_release);
                 interpDone_.store(seq, std::memory_order_release);
                 updateInfo(true);
+                answered_.store(polls_.load());
+                due = detail::Qpc::now();
+            }
+            // Ревизия 6: запрос setStickTuning() - так же синхронно.
+            if (const uint64_t seq = tuningSeq_.load(std::memory_order_acquire); seq != tuningSeen) {
+                tuningSeen = seq;
+                readSettings();
+                tuningOk_.store(enforceTuning(), std::memory_order_release);
+                tuningDone_.store(seq, std::memory_order_release);
                 answered_.store(polls_.load());
                 due = detail::Qpc::now();
             }
@@ -1880,7 +2119,17 @@ private:
     bool haveRestore_ = false;                // интерполяцию меняли: в close() вернуть restoreInterp_
     uint8_t restoreInterp_ = 0;               // (эти поля - только поток, владеющий портом)
     int restoreBuffer_ = -1;                  // буфер до первой записи; -1 - не трогать
-    bool restoreFailed_ = false;              // close() не смог вернуть сглаживание
+    bool restoreFailed_ = false;              // close() не смог вернуть сглаживание или настройки стика
+    // ревизия 6: настройки правого стика
+    mutable std::mutex tuningMutex_;          // wantTuning_
+    StickTuning wantTuning_;
+    std::atomic<uint64_t> tuningSeq_{0}, tuningDone_{0};
+    std::atomic<bool> tuningOk_{false};
+    std::atomic<int> boardProfiles_{0};
+    StickTuning boardTuning_;                 // под physMutex_
+    std::array<uint8_t, 400> lastImage_{};    // последний прочитанный образ (только поток, владеющий портом)
+    bool haveTuningRestore_ = false;          // настройки стика меняли: в close() вернуть tuningRestore_
+    std::array<uint8_t, 400> tuningRestore_{};
     std::atomic<uint64_t> settingsWrites_{0};
 
     mutable std::mutex physMutex_;  // phys_, physT_, snapT_, settings_, info_
