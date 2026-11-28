@@ -1,6 +1,10 @@
 // pad_bench_com.cpp - бенчмарк эталона геймпада по COM: makcu_gamepad_raw_transport.h + makcu_gamepad_renderer.h.
 //
 //   pad_bench_com.exe [--port COM5] [--live PREFIX [--from S] [--len S]] [--out PREFIX] [--no-latency]
+//   --tune k=v,...  (ревизия 6, 2026-11-28) на время бенчмарка поставить настройки правого стика платы (setStickTuning),
+//                   close() вернёт: timing, strength, inertia, micro, limit, mag, angle, curve, dz, anti, deadband
+//                   (проценты; strength=unset - «не задана»). Так сравнивается «гладкая кривая через обработку платы»
+//                   с рендерером: обработка платы действует на все варианты раздела 4.
 //
 // Что меряет:
 //   1. скорость PadTextureRenderer::step() (без железа): нс на такт;
@@ -200,6 +204,8 @@ int main(int argc, char** argv) {
     // плата всё равно объявляет cadence 1 мс, а Windows получает пакет раз в 4 мс - тогда --cadence 4000. 0 - cadence платы.
     double cadenceUs = 0.0;
     bool slowClone = false;  // --slowclone: presetOffSlowClone (Off, клон медленнее геймпада: hidusbf 250)
+    makcu::GamepadRawTransport::StickTuning tuning;  // --tune
+    std::string tuneText;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const bool more = i + 1 < argc;
@@ -226,6 +232,39 @@ int main(int argc, char** argv) {
         else if (a == "--ramp") ramp = true;
         else if (a == "--cadence" && more) cadenceUs = std::atof(argv[++i]);
         else if (a == "--slowclone") slowClone = true;
+        else if (a == "--tune" && more) {
+            tuneText = argv[++i];
+            std::string rest = tuneText;
+            bool bad = false;
+            while (!rest.empty()) {
+                const size_t c = rest.find(',');
+                const std::string kv = rest.substr(0, c);
+                rest = c == std::string::npos ? "" : rest.substr(c + 1);
+                const size_t e = kv.find('=');
+                if (e == std::string::npos) {
+                    bad = true;
+                    break;
+                }
+                const std::string k = kv.substr(0, e), v = kv.substr(e + 1);
+                const int n = v == "unset" ? makcu::GamepadRawTransport::StickTuning::kStrengthUnset : std::atoi(v.c_str());
+                if (k == "timing") tuning.timingVariance = n;
+                else if (k == "strength") tuning.strength = n;
+                else if (k == "inertia") tuning.inertia = n;
+                else if (k == "micro") tuning.micro = n;
+                else if (k == "limit") tuning.limit = n;
+                else if (k == "mag") tuning.magnitudeVariance = n;
+                else if (k == "angle") tuning.angleVariance = n;
+                else if (k == "curve") tuning.curveEnabled = n;
+                else if (k == "dz") tuning.centerDeadzone = n;
+                else if (k == "anti") tuning.antiDeadzone = n;
+                else if (k == "deadband") tuning.changeDeadband = n;
+                else bad = true;
+            }
+            if (bad) {
+                std::printf("--tune: ключи timing, strength, inertia, micro, limit, mag, angle, curve, dz, anti, deadband (k=v через запятую)\n");
+                return 2;
+            }
+        }
         else if (a == "--off") {
             // сглаживание платы Off: период команд 1 мс, без опережения, рендерер - presetOff (модель АЦП геймпада)
             off = true;
@@ -234,7 +273,7 @@ int main(int argc, char** argv) {
         } else {
             std::printf("pad_bench_com.exe [--port COM5] [--live PREFIX [--from S] [--len S]] [--out PREFIX] [--no-latency] [--off] [--period US] [--kappa K]\n"
                         "                  [--blend IN_MS,OUT_MS] [--set-smoothing off|fixed|auto [--buffer MS] [--keep]] [--buttons | --hold]\n"
-                        "                  [--poll US] [--ramp] [--mid2] [--cadence US] [--slowclone]\n");
+                        "                  [--poll US] [--ramp] [--mid2] [--cadence US] [--slowclone] [--tune k=v,...]\n");
             return 2;
         }
     }
@@ -276,6 +315,7 @@ int main(int argc, char** argv) {
         tx.keepSmoothingOnClose(keep);
     }
     if (pollUs > 0) tx.setPhysicalPollUs(pollUs);
+    if (tuning.any()) tx.setStickTuning(tuning);  // до open(): применится при открытии; close() вернёт
     std::string error;
     if (!tx.open(port, error)) {
         std::printf("[-] %s\n", error.c_str());
@@ -287,6 +327,12 @@ int main(int argc, char** argv) {
     if (tx.controllerKind() == 0) {
         std::printf("[-] плата не видит геймпад на USB3\n");
         return 1;
+    }
+    if (tuning.any()) {
+        const auto t = tx.stickTuning();
+        std::printf("[%c] --tune %s: на плате strength %d, inertia %d, micro %d, limit %d, разброс силы %d, угла %d, времени %d, кривая %d (зона %d, анти %d, deadband %d), профилей %d\n",
+            tx.stats().settingsWrites ? '+' : '-', tuneText.c_str(), t.strength, t.inertia, t.micro, t.limit, t.magnitudeVariance, t.angleVariance,
+            t.timingVariance, t.curveEnabled, t.centerDeadzone, t.antiDeadzone, t.changeDeadband, tx.boardProfileCount());
     }
     if (periodUs > 0) tx.setCommandPeriodUs(periodUs);
     periodUs = tx.commandPeriodUs();
