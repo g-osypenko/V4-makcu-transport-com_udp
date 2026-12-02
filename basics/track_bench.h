@@ -49,12 +49,17 @@
 //   --sens N       [--duty %,%..] [--seg MS] чувствительность через эталон: tx.setSensitivity(%) на
 //                  отрезок (по умолчанию 100,75,50,33,25,10 и 1000 мс), между отрезками 100 %. N кругов.
 //                  Фактическая доля - по сообщениям Raw Input с движением. Водите мышью кругами.
-//   --stress S     [--load inject,sens,track,busy,poll,getpos | idle] [--burst ON,OFF] [--withsens %] [--hand] [--slog FILE]
+//   --stress S     [--load inject|interp,sens,track,busy,poll,getpos | idle] [--burst ON,OFF] [--withsens %] [--hand] [--injevery MS,..] [--slog FILE]
 //                  прогон на стабильность платы: S секунд нагрузка выбранного состава (инжект кругами 1 кГц,
 //                  чувствительность --withsens или 50 %, слежение, клик раз в 2 с + блокировка X+Y на 0.5 с
 //                  раз в 10 с, poll - опрос кнопок 0x55 1000/с, getpos - опрос позиции 0x63 1000/с рядом с инжектом, только COM; по UDP не включать: темп). --burst: инжект порциями ON мс через OFF мс. Строка раз в секунду в журнал
 //                  (fflush, последняя переживёт зависание), раз в 10 с в консоль. Обрыв связи: нагрузка
 //                  снимается, 30 с ожидания самовосстановления, выход с кодом 3. --hand: надпись "водите".
+//                  interp - инжект MOVE 0x18 через интерполятор платы (0x1F), вместо raw 0x69; только COM.
+//   --phases "SEC:LOAD[:EVERY[:INTERP|auto|cal]];..."  фазы --stress подряд, один клик (см. перед runStress).
+//                  --injevery MS[,MS..]: move() раз в MS мс (2 = 500/с, 4 = 250/с), путь тот же. Пропажа мыши
+//                  при живом COM (инжект идёт, Raw Input всех мышей молчит 2 с) пишется в журнал, нагрузка
+//                  идёт дальше; мышь вернулась - следующее значение списка (лестница вниз).
 //
 // Тестовое окно должно быть в фокусе: Raw Input фонового окна Windows 11 прореживает.
 // Курсор заперт в окне. Esc - выход; блокировки снимаются и проверяются снимком 0x56.
@@ -110,6 +115,11 @@ template <class Tx, class = void>
 struct HasPollPosition : std::false_type {};
 template <class Tx>
 struct HasPollPosition<Tx, std::void_t<decltype(std::declval<Tx&>().pollPosition())>> : std::true_type {};
+// moveInterp(dx, dy): движение MOVE 0x18 через интерполятор платы (COM-эталон, для --load interp).
+template <class Tx, class = void>
+struct HasMoveInterp : std::false_type {};
+template <class Tx>
+struct HasMoveInterp<Tx, std::void_t<decltype(std::declval<Tx&>().moveInterp(int16_t{}, int16_t{}))>> : std::true_type {};
 int g_withSens = 100;  // --withsens %: в --inject держать tx.setSensitivity(%) весь прогон
 
 template <class Tx>
@@ -149,6 +159,10 @@ struct Ui {
     std::atomic<const wchar_t*> small{L""};
     std::atomic<double> rate{0.0};
     std::atomic<uint32_t> polls{0};
+    // --stress: опрос вызывающего (pollButtons / pollPosition) запросов и ответов за последнюю секунду.
+    // nullptr - старая строка "опросов 0x63" (слежение), "" - про опрос не писать.
+    std::atomic<const wchar_t*> pollLabel{nullptr};
+    std::atomic<uint32_t> pollAskS{0}, pollRepS{0};
     std::atomic<int> tgtX{-1}, tgtY{-1};  // --assist: цель в координатах клиента (-1 - нет)
 };
 Ui g_ui;
@@ -161,9 +175,13 @@ void drawStatus(HDC dc, HWND h) {
     RECT r;
     GetClientRect(h, &r);
     FillRect(dc, &r, reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1));
-    wchar_t line[256];
-    swprintf(line, 256, L"Raw Input: %llu сообщ., %.0f /с | опросов 0x63: %u | окно %ls   (Esc - выход)",
-        static_cast<unsigned long long>(g_rawN.load()), g_ui.rate.load(), g_ui.polls.load(),
+    wchar_t line[256], pollPart[96];
+    const wchar_t* pl = g_ui.pollLabel.load();
+    if (!pl) swprintf(pollPart, 96, L" | опросов 0x63: %u", g_ui.polls.load());
+    else if (*pl) swprintf(pollPart, 96, L" | %ls: %u запр. / %u отв. в с", pl, g_ui.pollAskS.load(), g_ui.pollRepS.load());
+    else pollPart[0] = L'\0';
+    swprintf(line, 256, L"Raw Input: %llu сообщ., %.0f /с%ls | окно %ls   (Esc - выход)",
+        static_cast<unsigned long long>(g_rawN.load()), g_ui.rate.load(), pollPart,
         foreground() ? L"в фокусе" : L"НЕ В ФОКУСЕ - кликните в окно");
     TextOutW(dc, 10, 8, line, static_cast<int>(wcslen(line)));
     const wchar_t* s = g_ui.small.load();
@@ -1900,16 +1918,102 @@ std::string g_stressLoad = "inject";  // --load inject,sens,track,busy (чере
 std::vector<int> g_burst;             // --burst ON,OFF: инжект порциями, мс (пусто - непрерывно)
 std::string g_stressLog;              // --slog FILE (пусто - stress_ДАТА_ВРЕМЯ.log в текущей папке)
 bool g_hand = false;                  // --hand: рука водит (надпись окна), иначе "не трогайте"
+// --injevery MS,MS..: move() не чаще раза в MS мс (2 = 500/с, 4 = 250/с; путь круга тот же, дельта копится).
+// Несколько значений - лестница: пропала мышь (Raw Input молчит при идущем инжекте) и вернулась -
+// следующее значение. Пусто - 1 мс (1000/с), как раньше.
+std::vector<int> g_injEvery;
 
 inline bool stressHas(const char* k) {
     return ("," + g_stressLoad + ",").find(std::string(",") + k + ",") != std::string::npos;
 }
 
+// Окончательные отказы записей движения (COM: reason 4 и прочие, когда цель-мышь недоступна).
+template <class S, class = void>
+struct HasRejected : std::false_type {};
+template <class S>
+struct HasRejected<S, std::void_t<decltype(std::declval<S&>().rejected)>> : std::true_type {};
+template <class S>
+uint64_t rejectedOf(const S& s) {
+    if constexpr (HasRejected<S>::value) return s.rejected;
+    else return 0;
+}
+
+// --phases "SEC:LOAD[:EVERY,..[:INTERP]];...": фазы подряд в одном прогоне (один клик в начале). LOAD - как в --load,
+// EVERY - как --injevery (пусто - 1 мс), INTERP - 0x1F на фазу: 0..100, auto, cal (подбор: перебор 255/100/75/50/25/0
+// по 4 с, выбирается дающее Raw ближе к 1000/с), не задано - не трогать. sens/track берутся из первой фазы.
+// Пример: 7200:inject:1;7200:getpos;7200:interp,getpos:4:cal;7200:inject,getpos:1. Добавлено 2026-11-27.
+struct StressPhase {
+    double sec = 0.0;
+    std::string load;
+    std::vector<int> every;
+    int interp = -1;  // -1 не трогать, -2 подбор, 0..100 / 255
+};
+std::string g_phases;
+inline std::vector<StressPhase> parsePhases(const std::string& spec) {
+    std::vector<StressPhase> v;
+    size_t i = 0;
+    while (i < spec.size()) {
+        size_t j = spec.find(';', i);
+        if (j == std::string::npos) j = spec.size();
+        const std::string item = spec.substr(i, j - i);
+        i = j + 1;
+        if (item.empty()) continue;
+        std::vector<std::string> f;
+        for (size_t a = 0;;) {
+            const size_t b = item.find(':', a);
+            f.push_back(item.substr(a, b == std::string::npos ? std::string::npos : b - a));
+            if (b == std::string::npos) break;
+            a = b + 1;
+        }
+        StressPhase ph;
+        ph.sec = std::atof(f[0].c_str());
+        if (f.size() > 1) ph.load = f[1];
+        if (f.size() > 2) {
+            for (size_t a = 0; a < f[2].size();) {
+                size_t b = f[2].find(',', a);
+                if (b == std::string::npos) b = f[2].size();
+                if (b > a) ph.every.push_back(std::atoi(f[2].substr(a, b - a).c_str()));
+                a = b + 1;
+            }
+        }
+        if (f.size() > 3 && !f[3].empty()) ph.interp = f[3] == "cal" ? -2 : f[3] == "auto" ? 255 : std::atoi(f[3].c_str());
+        if (ph.sec > 0.0) v.push_back(ph);
+    }
+    return v;
+}
+inline bool loadHas(const std::string& load, const char* k) {
+    return ("," + load + ",").find(std::string(",") + k + ",") != std::string::npos;
+}
+inline std::string interpText(int v) { return v < 0 ? "?" : v == 255 ? "AUTO" : std::to_string(v); }
+
 template <class T>
 int runStress(double seconds) {
-    const bool inj = stressHas("inject"), sens = stressHas("sens"), track = stressHas("track"), busy = stressHas("busy");
-    const bool poll = stressHas("poll");      // опрос кнопок 0x55 каждый тик (1000/с) рядом с инжектом
-    const bool getpos = stressHas("getpos");  // опрос позиции 0x63 каждый тик (1000/с) рядом с инжектом - как km.getpos у владельца
+    std::vector<StressPhase> phases = parsePhases(g_phases);
+    if (phases.empty()) {
+        StressPhase ph;
+        ph.sec = seconds;
+        ph.load = g_stressLoad;
+        ph.every = g_injEvery;
+        phases.push_back(ph);
+    } else {
+        seconds = 0.0;
+        for (const auto& ph : phases) seconds += ph.sec;
+    }
+    bool anyInterp = false, anyInterpSet = false;
+    for (auto& ph : phases) {
+        if (ph.every.empty()) ph.every.push_back(1);
+        for (int& e : ph.every) e = std::max(e, 1);
+        anyInterp = anyInterp || loadHas(ph.load, "interp");
+        anyInterpSet = anyInterpSet || ph.interp != -1;
+    }
+    g_injEvery = phases[0].every;
+    // interp: тот же круг и темп --injevery, но движение MOVE 0x18 через интерполятор платы (зависит от 0x1F),
+    // а не raw 0x69 (мимо интерполятора, запись = отчёт). Столбцы "записей"/"склеено" тогда про raw и стоят на 0.
+    bool interp = loadHas(phases[0].load, "interp");
+    bool inj = loadHas(phases[0].load, "inject") || interp, busy = loadHas(phases[0].load, "busy");
+    const bool sens = loadHas(phases[0].load, "sens"), track = loadHas(phases[0].load, "track");
+    bool poll = loadHas(phases[0].load, "poll");      // опрос кнопок 0x55 каждый тик (1000/с) рядом с инжектом
+    bool getpos = loadHas(phases[0].load, "getpos");  // опрос позиции 0x63 каждый тик (1000/с) - как km.getpos у владельца
     using TxT = typename T::Tx;
     // Опрос вызывающим: запросов и ответов 0x55 + 0x63 (у эталона без метода - 0).
     auto pollAsk = [](const auto& s) -> uint64_t {
@@ -1957,9 +2061,15 @@ int runStress(double seconds) {
         return std::string(s);
     };
     const int sensPct = g_withSens < 100 ? g_withSens : 50;
+    if (g_injEvery.empty()) g_injEvery.push_back(1);
+    for (int& e : g_injEvery) e = std::max(e, 1);
+    size_t stage = 0;  // ступень лестницы --injevery
+    std::string injDesc;
+    for (size_t k = 0; k < g_injEvery.size(); ++k) injDesc += (k ? " -> " : "") + std::to_string(1000 / g_injEvery[k]) + "/с";
     out(true, "[+] эталон: %s\n", tx.info().c_str());
     out(true, "[+] --stress %.0f с, старт %s, нагрузка: %s%s%s%s%s, порции %s, рука: %s, журнал %s\n", seconds, clock().c_str(),
-        inj ? "инжект 1 кГц " : "", sens ? "чувствительность " : "", track ? "слежение " : "",
+        inj ? ((interp ? "инжект MOVE 0x18 (через интерполятор) " : "инжект raw 0x69 ") + injDesc + (g_injEvery.size() > 1 ? " (ступень вниз после пропажи и возврата мыши) " : " ")).c_str() : "",
+        sens ? "чувствительность " : "", track ? "слежение " : "",
         (std::string(busy ? "клики+блокировки " : "") + (poll ? "опрос-0x55-1кГц " : "") + (getpos ? "опрос-позиции-0x63-1кГц " : "")).c_str(),
         (inj || sens || track || busy || poll || getpos) ? "" : "простой", g_burst.size() >= 2 ? (std::to_string(g_burst[0]) + "/" + std::to_string(g_burst[1]) + " мс").c_str() : "нет",
         g_hand ? "водит" : "не трогать", g_stressLog.c_str());
@@ -1973,9 +2083,44 @@ int runStress(double seconds) {
     say(g_hand ? L"ВОДИТЕ МЫШЬЮ КРУГАМИ, НЕ ОСТАНАВЛИВАЯСЬ" : L"НЕ ТРОГАЙТЕ МЫШЬ", inj ? kHintInj : kHintIdle);
     sleepMs(1500.0);
     if (getpos && !HasPollPosition<TxT>::value) out(true, "[-] getpos: в этом эталоне pollPosition() нет - опроса не будет\n");
+    if (phases.size() > 1) {
+        for (size_t k = 0; k < phases.size(); ++k) {
+            out(true, "[+] фаза %zu/%zu: %.0f с, нагрузка %s, move() раз в %d мс%s%s\n", k + 1, phases.size(), phases[k].sec,
+                phases[k].load.c_str(), phases[k].every[0], phases[k].interp == -2 ? ", 0x1F подбор" : "",
+                phases[k].interp >= 0 ? (", 0x1F " + interpText(phases[k].interp)).c_str() : "");
+        }
+    }
+    if ((anyInterp || anyInterpSet) && !HasMoveInterp<TxT>::value) {
+        out(true, "[-] interp: в этом эталоне moveInterp() (MOVE 0x18) нет - только COM\n");
+        tx.close();
+        if (lf) std::fclose(lf);
+        return 2;
+    }
+    // Движение выбранным путём: raw 0x69 (move) или MOVE 0x18 (moveInterp).
+    auto sendMove = [&](int16_t dx, int16_t dy) -> bool {
+        if constexpr (HasMoveInterp<TxT>::value) {
+            if (interp) return tx.moveInterp(dx, dy);
+        }
+        return tx.move(dx, dy);
+    };
     if (getpos && track) out(true, "[!] getpos вместе с track: ответы опроса смешаются со слежением\n");
-    out(true, "время    |    с | move/с | Raw/с | max пауза Raw, мс | записей | склеено | 0x63 отв./с | маска/с | опрос запр./отв. в с | связь | обрывов | окно в фокусе\n");
+    out(true, "время    |    с | move/с | Raw/с | max пауза Raw, мс | записей | склеено | отказ 0x69/с | 0x63 отв./с | маска/с | опрос запр./отв. в с | связь | обрывов | окно в фокусе\n");
+    int interp0 = -1;  // 0x1F до прогона - вернуть в конце
+    auto setInterp = [&](int v) -> int {
+        if constexpr (HasMoveInterp<TxT>::value) return tx.interp(v);
+        else return -1;
+    };
+    if (anyInterpSet) {
+        interp0 = setInterp(-1);
+        out(true, "[i] 0x1F до прогона: %s\n", interpText(interp0).c_str());
+    }
     const auto s0 = tx.stats();
+    uint64_t rejPrev = rejectedOf(s0);
+    // Пропажа мыши при живом COM (как отвал 2026-11-21): инжект идёт, а Raw Input молчит 2 с подряд.
+    int silentRun = 0, mouseLosses = 0;
+    bool mouseLost = false;
+    int64_t mouseLostAt = 0;
+    std::string events;  // для итога
     const uint64_t raw0 = g_rawTotal.load();
     const int64_t sx0 = g_rawSumX.load(), sy0 = g_rawSumY.load();
     const int64_t t0 = Q::now(), sec = Q::fromUs(1e6);
@@ -1983,15 +2128,103 @@ int runStress(double seconds) {
     int64_t sentX = 0, sentY = 0, pendX = 0, pendY = 0;
     uint64_t moves = 0, movesPrev = 0, rawPrev = raw0, posPrev = s0.posReplies, togPrev = s0.sensToggles;
     uint64_t bpPrev = pollAsk(s0), brPrev = pollRep(s0);
+    g_ui.pollLabel = (poll && getpos) ? L"опрос 0x55+0x63" : getpos ? L"опрос позиции 0x63" : poll ? L"опрос кнопок 0x55" : L"";
     double phase = 0.0, fx = 0.0, fy = 0.0;
     int silentS = 0, rep = 0;
     bool rawSilentNoted = false, back = false;
     g_rawMaxGap.store(0);
+    // Фазы и подбор 0x1F.
+    static const int kCal[] = {255, 100, 75, 50, 25, 0};
+    const int kCalN = static_cast<int>(sizeof(kCal) / sizeof(kCal[0]));
+    size_t ph = 0;
+    int64_t phaseEnd = t0 + Q::fromUs(phases[0].sec * 1e6);
+    int calIdx = -1;
+    bool calMeas = false;
+    int64_t calT = 0;
+    uint64_t calRaw0 = 0;
+    std::vector<std::pair<int, double>> calRes;
+    auto phaseSetup = [&](size_t k) {
+        const StressPhase& p = phases[k];
+        interp = loadHas(p.load, "interp");
+        inj = loadHas(p.load, "inject") || interp;
+        busy = loadHas(p.load, "busy");
+        poll = loadHas(p.load, "poll");
+        getpos = loadHas(p.load, "getpos");
+        g_injEvery = p.every;
+        stage = 0;
+        g_ui.pollLabel = (poll && getpos) ? L"опрос 0x55+0x63" : getpos ? L"опрос позиции 0x63" : poll ? L"опрос кнопок 0x55" : L"";
+        if (p.interp >= 0) {
+            const int r = setInterp(p.interp);
+            out(true, "[+] 0x1F = %s (ответ платы %s)\n", interpText(p.interp).c_str(), interpText(r).c_str());
+        } else if (p.interp == -2) {
+            calIdx = 0;
+            calMeas = false;
+            calRes.clear();
+            const int r = setInterp(kCal[0]);
+            calT = Q::now();
+            out(true, "[i] подбор 0x1F: %s (ответ %s), по 4 с на значение\n", interpText(kCal[0]).c_str(), interpText(r).c_str());
+        }
+        if (phases.size() > 1) {
+            wchar_t hint[160];
+            swprintf(hint, 160, L"фаза %d из %d: %ls; Esc - досрочно", static_cast<int>(k + 1), static_cast<int>(phases.size()),
+                inj ? (interp ? L"инжект через интерполятор" : L"инжект мимо интерполятора") : L"без инжекта");
+            say(g_hand ? L"ВОДИТЕ МЫШЬЮ КРУГАМИ, НЕ ОСТАНАВЛИВАЯСЬ" : L"НЕ ТРОГАЙТЕ МЫШЬ", hint);
+        }
+    };
+    if (phases[0].interp != -1 || phases.size() > 1) {
+        phaseSetup(0);
+        due = Q::now();
+    }
     for (uint64_t tick = 0; !g_stop.load(); ++tick) {
         spinUntil(due);
         due += Q::fromUs(1000.0);
         const int64_t now = Q::now();
         if (!lostAt && now - t0 >= Q::fromUs(seconds * 1e6)) break;
+        if (!lostAt && now >= phaseEnd && ph + 1 < phases.size()) {
+            ++ph;
+            phaseEnd = now + Q::fromUs(phases[ph].sec * 1e6);
+            calIdx = -1;
+            out(true, "[+] ФАЗА %zu/%zu %s, на %.0f с прогона: нагрузка %s, move() раз в %d мс\n", ph + 1, phases.size(),
+                clock().c_str(), Q::toUs(now - t0) / 1e6, phases[ph].load.c_str(), phases[ph].every[0]);
+            char e[160];
+            std::snprintf(e, sizeof(e), "фаза %zu с %s", ph + 1, clock().c_str());
+            events += std::string(events.empty() ? "" : "; ") + e;
+            phaseSetup(ph);
+            due = Q::now();
+            continue;
+        }
+        if (calIdx >= 0) {
+            if (!calMeas && now - calT >= Q::fromUs(1e6)) {
+                calMeas = true;
+                calRaw0 = g_rawTotal.load();
+                calT = now;
+            } else if (calMeas && now - calT >= Q::fromUs(3e6)) {
+                const double rate = static_cast<double>(g_rawTotal.load() - calRaw0) / (Q::toUs(now - calT) / 1e6);
+                out(true, "[i] подбор 0x1F: %s -> Raw %.0f/с при %d командах/с\n", interpText(kCal[calIdx]).c_str(), rate,
+                    1000 / g_injEvery[stage]);
+                calRes.push_back({kCal[calIdx], rate});
+                if (++calIdx < kCalN) {
+                    const int r = setInterp(kCal[calIdx]);
+                    if (r != kCal[calIdx]) out(true, "[!] подбор 0x1F: поставить %s, ответ %s\n", interpText(kCal[calIdx]).c_str(), interpText(r).c_str());
+                    calT = Q::now();
+                    calMeas = false;
+                } else {
+                    size_t best = 0;
+                    for (size_t k = 1; k < calRes.size(); ++k) {
+                        if (std::fabs(calRes[k].second - 1000.0) < std::fabs(calRes[best].second - 1000.0)) best = k;
+                    }
+                    const int r = setInterp(calRes[best].first);
+                    out(true, "[+] подбор 0x1F: выбрано %s (Raw %.0f/с), ответ платы %s\n", interpText(calRes[best].first).c_str(),
+                        calRes[best].second, interpText(r).c_str());
+                    char e[160];
+                    std::snprintf(e, sizeof(e), "0x1F подобрано %s (Raw %.0f/с)", interpText(calRes[best].first).c_str(), calRes[best].second);
+                    events += std::string(events.empty() ? "" : "; ") + e;
+                    calIdx = -1;
+                }
+                due = Q::now();
+                continue;
+            }
+        }
         if (busy && !lostAt) {
             using makcu::LockTarget;
             if (tick % 2000 == 1000) tx.press(makcu::MouseButton::Left);
@@ -2019,7 +2252,8 @@ int runStress(double seconds) {
             fy -= static_cast<double>(iy);
             pendX += ix;
             pendY += iy;
-            if ((pendX || pendY) && tx.move(static_cast<int16_t>(pendX), static_cast<int16_t>(pendY))) {
+            if (tick % static_cast<uint64_t>(g_injEvery[stage]) == 0 && (pendX || pendY) &&
+                sendMove(static_cast<int16_t>(pendX), static_cast<int16_t>(pendY))) {
                 ++moves;
                 sentX += pendX;
                 sentY += pendY;
@@ -2034,25 +2268,65 @@ int runStress(double seconds) {
         const double gapMs = Q::toUs(g_rawMaxGap.exchange(0)) / 1000.0;
         const double el = Q::toUs(now - t0) / 1e6;
         const uint64_t mv = moves - movesPrev, rw = raw - rawPrev;
-        out(rep % 10 == 0 || lostAt, "%s | %4.0f | %6llu | %5llu | %17.1f | %7llu | %7llu | %11llu | %7llu | %9llu/%-9llu | %5s | %7llu | %s\n", clock().c_str(), el,
+        const uint64_t rej = rejectedOf(st) - rejPrev;
+        rejPrev = rejectedOf(st);
+        out(rep % 10 == 0 || lostAt || mouseLost || rw == 0, "%s | %4.0f | %6llu | %5llu | %17.1f | %7llu | %7llu | %12llu | %11llu | %7llu | %9llu/%-9llu | %5s | %7llu | %s\n", clock().c_str(), el,
             static_cast<unsigned long long>(mv), static_cast<unsigned long long>(rw), gapMs,
             static_cast<unsigned long long>(T::records(st) - T::records(s0)), static_cast<unsigned long long>(T::merged(st) - T::merged(s0)),
+            static_cast<unsigned long long>(rej),
             static_cast<unsigned long long>(st.posReplies - posPrev), static_cast<unsigned long long>(st.sensToggles - togPrev),
             static_cast<unsigned long long>(pollAsk(st) - bpPrev), static_cast<unsigned long long>(pollRep(st) - brPrev),
             st.connected ? "да" : "НЕТ", static_cast<unsigned long long>(st.linkLost - s0.linkLost),
             foreground() ? "да" : "НЕТ (Raw Input прорежен)");
-        // Инжект шёл всю секунду, а Raw Input молчит: мышь в ПК умерла раньше, чем транспорт заметил.
-        if (inj && !lostAt && g_burst.empty() && mv > 500 && rw == 0) {
-            ++silentS;
-            if (!rawSilentNoted) {
-                out(true, "[!] %s, %.0f с: move() идут (%llu/с), а Raw Input молчит\n", clock().c_str(), el, static_cast<unsigned long long>(mv));
-                rawSilentNoted = true;
+        // Инжект шёл всю секунду, а Raw Input молчит: мышь в ПК пропала (COM при этом может быть жив).
+        if (inj && !lostAt && g_burst.empty() && mv >= 100) {
+            if (rw == 0) {
+                ++silentS;
+                ++silentRun;
+                if (!rawSilentNoted) {
+                    out(true, "[!] %s, %.0f с: move() идут (%llu/с), а Raw Input молчит\n", clock().c_str(), el, static_cast<unsigned long long>(mv));
+                    rawSilentNoted = true;
+                }
+                if (silentRun == 2 && !mouseLost) {
+                    mouseLost = true;
+                    mouseLostAt = now;
+                    ++mouseLosses;
+                    char e[200];
+                    std::snprintf(e, sizeof(e), "мышь пропала %s (%.0f с, инжект %d/с)", clock().c_str(), el, 1000 / g_injEvery[stage]);
+                    events += std::string(events.empty() ? "" : "; ") + e;
+                    out(true, "[!] МЫШЬ ПРОПАЛА %s, на %.0f с прогона, инжект %d/с: Raw Input молчит 2 с, COM %s, отказов 0x69 за с %llu. "
+                              "Нагрузка идёт дальше, жду возврата мыши\n", clock().c_str(), el, 1000 / g_injEvery[stage],
+                        st.connected ? "жив" : "НЕТ", static_cast<unsigned long long>(rej));
+                    say(L"МЫШЬ ПРОПАЛА - НЕ ТРОГАЙТЕ, ЖДУ ВОЗВРАТА", L"нагрузка идёт дальше; Esc - досрочно");
+                }
+            } else {
+                silentRun = 0;
+                if (mouseLost) {
+                    mouseLost = false;
+                    const double away = Q::toUs(now - mouseLostAt) / 1e6;
+                    char e[200];
+                    std::snprintf(e, sizeof(e), "вернулась %s через %.0f с", clock().c_str(), away);
+                    events += std::string("; ") + e;
+                    out(true, "[+] МЫШЬ ВЕРНУЛАСЬ %s, через %.0f с\n", clock().c_str(), away);
+                    if (stage + 1 < g_injEvery.size()) {
+                        ++stage;
+                        std::snprintf(e, sizeof(e), "инжект понижен до %d/с на %.0f с", 1000 / g_injEvery[stage], el);
+                        events += std::string("; ") + e;
+                        out(true, "[+] ИНЖЕКТ ПОНИЖЕН до %d/с (move() раз в %d мс), %s\n", 1000 / g_injEvery[stage], g_injEvery[stage], clock().c_str());
+                    }
+                    wchar_t hint[128];
+                    swprintf(hint, 128, L"прогон на стабильность: инжект %d/с; Esc - досрочно", 1000 / g_injEvery[stage]);
+                    say(g_hand ? L"ВОДИТЕ МЫШЬЮ КРУГАМИ, НЕ ОСТАНАВЛИВАЯСЬ" : L"НЕ ТРОГАЙТЕ МЫШЬ", hint);
+                }
             }
         }
         movesPrev = moves;
         rawPrev = raw;
         posPrev = st.posReplies;
         togPrev = st.sensToggles;
+        g_ui.pollAskS = static_cast<uint32_t>(pollAsk(st) - bpPrev);
+        g_ui.pollRepS = static_cast<uint32_t>(pollRep(st) - brPrev);
+        if (g_ui.hwnd) InvalidateRect(g_ui.hwnd, nullptr, FALSE);
         bpPrev = pollAsk(st);
         brPrev = pollRep(st);
         if (!lostAt && st.linkLost != s0.linkLost) {
@@ -2068,6 +2342,7 @@ int runStress(double seconds) {
             break;
         }
     }
+    if (anyInterp) sleepMs(500.0);  // интерполятор платы дотягивает хвост MOVE 0x18 - иначе сумма Windows неполная
     const double total = Q::toUs(Q::now() - t0) / 1e6;
     const int64_t wx = g_rawSumX.load() - sx0, wy = g_rawSumY.load() - sy0;
     out(true, "%s\n", tx.statsLine().c_str());
@@ -2077,6 +2352,12 @@ int runStress(double seconds) {
         static_cast<long long>(sentX), static_cast<long long>(sentY), static_cast<long long>(wx), static_cast<long long>(wy),
         g_hand ? " (рука водила: путь не сравнивается)" : (wx == sentX && wy == sentY ? " (совпал)" : " <-- путь не совпал"),
         static_cast<unsigned long long>(g_rawTotal.load() - raw0), silentS);
+    out(true, "мышь: пропаж %d%s%s; инжект в конце %d/с\n", mouseLosses, events.empty() ? "" : " - ", events.c_str(),
+        1000 / g_injEvery[stage]);
+    if (interp0 >= 0) {
+        const int r = setInterp(interp0);
+        out(true, "[+] 0x1F возвращена: %s (ответ платы %s)\n", interpText(interp0).c_str(), interpText(r).c_str());
+    }
     if (track) tx.setTracking(false);
     tx.close();
     say(L"ГОТОВО");
@@ -2128,6 +2409,11 @@ inline bool parseArg(Args& a, int& i, int argc, char** argv) {
     else if (std::strcmp(k, "--burst") == 0 && more) parseList(argv[++i], g_burst);
     else if (std::strcmp(k, "--slog") == 0 && more) g_stressLog = argv[++i];
     else if (std::strcmp(k, "--hand") == 0) g_hand = true;
+    else if (std::strcmp(k, "--injevery") == 0 && more) parseList(argv[++i], g_injEvery);
+    else if (std::strcmp(k, "--phases") == 0 && more) {
+        g_phases = argv[++i];
+        a.stressS = 1.0;  // длительность - сумма фаз
+    }
     else if (std::strcmp(k, "--duty") == 0 && more) parseList(argv[++i], g_pwmDuty);
     else if (std::strcmp(k, "--pwmperiod") == 0 && more) parseList(argv[++i], g_pwmPeriodUs);
     else if (std::strcmp(k, "--oneway") == 0) g_pwmOneWay = true;

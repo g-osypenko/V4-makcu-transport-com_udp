@@ -287,6 +287,7 @@ public:
         uint64_t clamped = 0;         // ответов с позицией на краю (движение за краем потеряно)
         // Опрос позиции вызывающим (pollPosition)
         uint64_t posAsk = 0;          // запросов pollPosition()
+        uint64_t interpMoves = 0;     // кадров moveInterp() (0x18) ушло в порт
         uint64_t posAnyReplies = 0;   // всех ответов 0x63 (и на опрос слежения)
     };
 
@@ -415,6 +416,42 @@ public:
         if (!sendFrame(q, sizeof(q))) return false;
         posAsk_.fetch_add(1, std::memory_order_relaxed);
         return true;
+    }
+    // ---- движение через интерполятор платы: MAK_API MOVE 0x18 (только для стенда) -------
+    // DE AD 04 00 18 x:i16 y:i16, без ответа. В отличие от move() (raw 0x69) идёт через
+    // интерполятор прошивки, поэтому зависит от 0x1F (AUTO / 0..100) - так шлют km.move и
+    // SDK mak-suite. С move() в одном потоке не смешивать: raw ждёт, пока опустеет очередь
+    // интерполятора. Доставку не видно (ответа нет), stats().interpMoves - сколько ушло в порт.
+    // false - кольцо записи занято или связи нет. Добавлено 2026-11-27 для стенда (--load interp).
+    bool moveInterp(int16_t dx, int16_t dy) {
+        std::lock_guard<std::mutex> lock(sendMutex_);
+        if (!linkUpLocked()) return false;
+        const auto ux = static_cast<uint16_t>(dx), uy = static_cast<uint16_t>(dy);
+        const uint8_t f[9] = {0xDE, 0xAD, 0x04, 0x00, 0x18, static_cast<uint8_t>(ux), static_cast<uint8_t>(ux >> 8),
+            static_cast<uint8_t>(uy), static_cast<uint8_t>(uy >> 8)};
+        if (!sendFrame(f, sizeof(f))) return false;
+        interpMoves_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    // Интерполяция 0x1F (слайдер Toolkit "Mouse injection / Interpolate"): 0..100 или 255 = AUTO, live, в NOR не
+    // пишется. Действует только на MOVE 0x18 / km.move, на raw 0x69 - нет. v < 0 - только прочитать (GET).
+    // Возвращает значение из ответа платы или -1 (нет ответа за timeoutMs). Добавлено 2026-11-27 для стенда.
+    int interp(int v = -1, int timeoutMs = 200) {
+        interpLast_.store(-1, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(sendMutex_);
+            if (!linkUpLocked()) return -1;
+            const uint8_t get[5] = {0xDE, 0xAD, 0x00, 0x00, kOpInterp};
+            const uint8_t set[6] = {0xDE, 0xAD, 0x01, 0x00, kOpInterp, static_cast<uint8_t>(v)};
+            if (!(v < 0 ? sendFrame(get, sizeof(get)) : sendFrame(set, sizeof(set)))) return -1;
+        }
+        const int64_t end = detail::Qpc::now() + detail::Qpc::fromUs(timeoutMs * 1000.0);
+        while (detail::Qpc::now() < end) {
+            const int r = interpLast_.load(std::memory_order_acquire);
+            if (r >= 0) return r;
+            Sleep(1);
+        }
+        return -1;
     }
     struct BoardPos {
         int x = 0;
@@ -672,6 +709,7 @@ public:
         s.tracking = trackOn_.load();
         s.posPolls = posPolls_.load();
         s.posAsk = posAsk_.load();
+        s.interpMoves = interpMoves_.load();
         s.posAnyReplies = posAnyReplies_.load();
         s.posLost = posLost_.load();
         s.recentres = recentres_.load();
@@ -732,6 +770,7 @@ private:
     static constexpr uint8_t kOpPhysButtons = 0x55;    // V4.036+: GET -> mask:u8 физических кнопок
     static constexpr uint8_t kOpInjectSnapshot = 0x56; // GET -> 40 байт: [0] инжект-кнопки, [1..2] блокировки
     static constexpr uint8_t kOpLock = 0x60;           // SET target:u8 state:u8 (без ответа)
+    static constexpr uint8_t kOpInterp = 0x1F;         // GET/SET интерполяция MOVE 0x18: u8 0..100 / 255 AUTO
     static constexpr uint8_t kOpGetPos = 0x63;         // GET -> x:u16 y:u16 позиция платы (зажата в km.screen)
     static constexpr uint8_t kOpScreen = 0x64;         // GET -> w:u16 h:u16; SET w h (без ответа): позиция в центр
     static constexpr uint8_t kOpRawMove = 0x69;
@@ -1674,6 +1713,8 @@ private:
                 lastPos_.store(static_cast<uint32_t>(p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24), std::memory_order_release);
                 posAnyReplies_.fetch_add(1, std::memory_order_relaxed);
                 onPos(p);
+            } else if (op == kOpInterp && plen == 1) {
+                interpLast_.store(p[0], std::memory_order_release);
             } else if (op == kOpScreen && plen >= 4) {
                 screenW_.store(static_cast<uint16_t>(p[0] | p[1] << 8), std::memory_order_release);
                 screenH_.store(static_cast<uint16_t>(p[2] | p[3] << 8), std::memory_order_release);
@@ -2174,6 +2215,8 @@ private:
     std::atomic<uint32_t> screenReplies_{0};
     std::atomic<uint64_t> posPolls_{0}, posLost_{0}, recentres_{0};
     std::atomic<uint64_t> posAsk_{0}, posAnyReplies_{0};  // pollPosition(): запросов; всех ответов 0x63
+    std::atomic<int> interpLast_{-1};       // interp(): последний ответ 0x1F
+    std::atomic<uint64_t> interpMoves_{0};  // moveInterp(): кадров 0x18 в порт
     std::atomic<uint32_t> lastPos_{0};               // последний ответ 0x63: x в младших 16 битах, y в старших
     mutable std::mutex posMutex_;                   // всё ниже - под ним (пишет поток чтения)
     int64_t physX_ = 0, physY_ = 0;
