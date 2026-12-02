@@ -213,6 +213,9 @@ int main(int argc, char** argv) {
     // Windows закрывает порт сам. Иначе программа держит COM7 Toolkit и его отчёт без снимка устройства («lease busy»).
     double releaseOnStall = 0.0;
     int streamMs = 0;  // --stream [MS]
+    // --smoothing off|fixed|auto (2026-11-30, 4165): сглаживание платы на время прогона - tx.setSmoothing() (0x1D без SAVE),
+    // close() возвращает прежнее. Без ключа режим не трогается.
+    int smoothing = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--port" && i + 1 < argc) port = argv[++i];
@@ -222,12 +225,19 @@ int main(int argc, char** argv) {
         else if (a == "--keep-going" && i + 1 < argc) keepGoing = std::atof(argv[++i]);
         else if (a == "--release-on-stall" && i + 1 < argc) releaseOnStall = std::atof(argv[++i]);
         else if (a == "--stream") streamMs = (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') ? std::atoi(argv[++i]) : 1;
-        else if (a == "--list") {
+        else if (a == "--smoothing" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            smoothing = v == "off" ? 0 : v == "fixed" ? 1 : v == "auto" ? 2 : -2;
+            if (smoothing == -2) {
+                std::printf("[-] --smoothing off|fixed|auto\n");
+                return 1;
+            }
+        } else if (a == "--list") {
             for (const Step& s : kSteps) std::printf("%-11s %s\n", s.name, s.what);
             std::printf("p<N>[-c<M>] свободная ступень: опрос N/с (100..2000), круг стиком M команд/с (до 1000)\n");
             return 0;
         } else {
-            std::printf("pad_soak.exe [--port COM5] [--step S] [--steps a,b,c] [--from NAME] [--keep-going S] [--release-on-stall S] [--stream [MS]] [--list]\n");
+            std::printf("pad_soak.exe [--port COM5] [--step S] [--steps a,b,c] [--from NAME] [--keep-going S] [--release-on-stall S] [--stream [MS]] [--smoothing off|fixed|auto] [--list]\n");
             return 1;
         }
     }
@@ -284,6 +294,17 @@ int main(int argc, char** argv) {
         }
         Sleep(1000);
         std::printf("[+] %s геймпад появился: %s\n", nowText().c_str(), tx.info().c_str());
+    }
+    if (smoothing >= 0) {
+        static const char* kNames[] = {"Off", "Fixed", "Auto"};
+        const bool ok = tx.setSmoothing(static_cast<uint8_t>(smoothing), 4000);
+        std::printf("[%c] %s сглаживание платы -> %s: %s\n", ok ? '+' : '-', nowText().c_str(), kNames[smoothing],
+            ok ? "применено (без SAVE, close() вернёт прежнее)" : "НЕ применилось");
+        if (!ok) {
+            tx.close();
+            return 1;
+        }
+        std::printf("[i] %s\n", tx.info().c_str());
     }
     if (streamMs > 0) {
         const auto ss = tx.stats();

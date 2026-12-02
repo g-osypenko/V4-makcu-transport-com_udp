@@ -1745,8 +1745,11 @@ private:
         int64_t lastCmdT = 0, nextKindsT = 0, lostT = 0, nextRetryT = 0;
         uint64_t tickNo = 0, lastCmdTick = 0;
         uint64_t releaseSeen = releaseSeq_.load();
-        uint64_t interpSeen = interpSeq_.load();
-        uint64_t tuningSeen = tuningSeq_.load();
+        // С выполненных, а не с поступивших (2026-11-30): setSmoothing() / setStickTuning() сразу после open() могли
+        // увеличить счётчик раньше, чем поток дошёл до этой строки, - запрос считался выполненным и не выполнялся
+        // (setSmoothing ждал и возвращал false). Повтор уже выполненного безвреден: enforce* ничего не пишет, если так и есть.
+        uint64_t interpSeen = interpDone_.load();
+        uint64_t tuningSeen = tuningDone_.load();
         uint64_t streamSeen = streamSeq_.load();  // open() уже применил поток в connect()
         int64_t nextStreamCheckT = 0;
         double blendW = 0.0;        // вес цели в плавном входе и выходе, 0..1
