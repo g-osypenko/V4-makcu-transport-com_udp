@@ -1,4 +1,4 @@
-# Эталон транспорта мыши medius (C++), ревизия 1
+# Эталон транспорта мыши medius (C++), ревизия 2
 
 **medius - сторонняя прошивка для платы MAKCU, НЕ прошивка MAKCU.** Эталоны MAKCU (`basics/comport_way`, `basics/udp_way`) на ней
 не работают, этот - не работает на MAKCU. Решение владельца 2026-11-21: эталон на C++ поверх официальной библиотеки medius
@@ -35,7 +35,9 @@ g++ -std=c++17 -O2 -Wall -Wextra -I ..\..\..\medius\medius-capi\include example_
 | `setButtonLock(кнопка, bool)` | блокировка физической кнопки (инжект проходит) | да: `--locks`, левая: 18 нажатий рукой - 0 в Windows |
 | `setScale(ось, направление, %)` | доля руки -255..255 %; инжект не трогается | путь вызовов - стенд `--scale`: точно до десятых |
 | `setSensitivity(%)` | `setScale` на X и Y, Both | то же |
-| `setAgainstScale / setWithScale(%)` | доля руки против / по инжекту (нужен живой Bearing) | нет |
+| `setAgainstScale / setWithScale(%)` | доля руки против / по инжекту (нужен живой Bearing) | стенд `../medius_assist` 2026-12-15: Against работает (у неподвижной цели режет мало), With 130: у неподвижной цели усиления не видно, у движущейся - доля 120 % против базы 106 % |
+| `HandModel`, `physical().passX/passY`, `startPhysical(onMove, onHand)` | ревизия 2: сколько руки дойдёт до ПК после масштаба (по документации; для планера программы) | офлайн `handmodel_test.cpp` - все примеры документации; на плате дрейф за 3 с 0.8 отсчёта при частой смене масштаба (после правки: плата обнуляет остаток при смене масштаба, `scaleResetsCarry`, `boardLagUs` 1000) - `../README.md`, «Помощь как на консоли» |
+| `setBearing(ms, vector)`, `setRender(mode, full)`, `setRiding(ms)`, `queryOptions`, `setModelTailUs` | ревизия 2: Options платы; **хранятся в плате**, эталон возвращает прежние в `close()` | `setBearing` - стенд `medius_assist` (Vector и обратно, после прогона `medius_info`: Bearing 20 мс PerAxis, Render De-spiked, riding выкл, блокировок нет - как до него); `setRender` / `setRiding` - нет |
 | `setLock(ось, напр., bool)`, `unlockAll()` | масштаб 0 / всё на 100 (`unlockAll` снимает и блокировки кнопок) | `setLock` да: `--locks`; `unlockAll` нет |
 | `startPhysical([onMove])`, `physical()`, `physicalButtons()` | поток CATCH: движение руки до масштаба и блокировок, кнопки мыши | да: `--check` (1470 событий за 3 с, кнопки 4 события), стенд (сумма = Windows) |
 | `health()`, `mouseAttached()`, `boardStats()` | запросы к плате, ~0.15-0.4 мс | да |
