@@ -63,6 +63,7 @@ fn main() {
     show("bearing", device.query_bearing());
     show("render", device.query_render());
     show("spread", device.query_spread());
+    show("exact polling", device.query_exact_polling()); // fw 3.5.1+
     show("emit_pace", device.query_emit_pace());
 
     println!("\n== runtime ==");

@@ -14,6 +14,16 @@
 Render De-spiked, Bearing 20 мс по осям, riding выкл). В этот день вышла medius v3.5.1 (протокол 11, C ABI 12): владелец решил
 остаться на 3.5.0; на 3.5.1 понадобится обновить `medius/` и пересобрать DLL и всё, что на ней.
 
+**2026-12-18 плата на medius v3.5.1** (протокол 11, C ABI 12; владелец обновил прошивку). `medius/` переведена на тег `v3.5.1`,
+`medius_capi.dll` пересобрана (`cargo build --release -p medius-capi`) и разложена сюда и в `perfect-transport-medius/`; пересобраны
+`example_medius`, `controls_medius`, `handmodel_test`, `medius_stress`, `medius_assist`, `medius_info`. `example_medius --check`:
+fw 3.5.1 proto 11, мышь да, клон да, профиль выучен, Render De-spiked, Spread 100 %, Emit 1000 Гц; `handmodel_test` - все проверки.
+Библиотека 3.5.0 на плате 3.5.1 не открывается: `ERR_BAD_PROTO_VER` (статус 4, «unsupported protocol version 11 (expected 10)»),
+и наоборот - версия библиотеки и прошивки должны совпадать. Новое в 3.5.1 для нас: опция Exact polling (по умолчанию вкл: плата
+опрашивает мышь в такт чтениям ПК; выкл - каждые 1 мс без ожидания ПК, «если клики приходят поздно»), `set/query_exact_polling`;
+починено «инжект мог недодать движение после discard/flush» и переподключение некоторых ресиверов после перезагрузки ПК.
+`medius_transport.h` (эталон) не менялся: новых обязательных вызовов нет.
+
 ## Инструменты
 
 | Что | Сборка | Запуск |
