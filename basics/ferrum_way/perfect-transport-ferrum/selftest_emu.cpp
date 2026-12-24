@@ -110,9 +110,12 @@ static void testFerrum(const char* title, EmuPort::Config c, Options o = Options
     r.tx.waitIdle();
     CHECK(r.emu->swButtons() == 0x02, "tap down %02X", r.emu->swButtons());
     CHECK(waitFor([&] { return r.emu->swButtons() == 0; }, 200), "tap release");
-    r.tx.click(Button::Middle);
+    r.tx.press(Button::Middle);
+    r.tx.click(Button::Middle);  // клик перебивает нажатие: транспорт его забывает
     r.tx.waitIdle();
     CHECK(r.emu->output().clicks[2] == 1, "km.click(2)");
+    CHECK(!(r.tx.heldButtons() & 0x04) && !(r.emu->swButtons() & 0x04), "click overrides press: held %02X sw %02X",
+          r.tx.heldButtons(), r.emu->swButtons());
 
     // блокировки: X только вправо
     CHECK(r.tx.setLock(Axis::X, Dir::Pos, true), "setLock");
@@ -144,6 +147,21 @@ static void testFerrum(const char* title, EmuPort::Config c, Options o = Options
           (long long)ph.wheel);
     CHECK(ph.buttons == 0x04 && ph.buttonEvents == 6, "buttons %02X events %llu", ph.buttons, (unsigned long long)ph.buttonEvents);
 
+    // монитор доставки: игровой ПК получил инжект + руку (X вправо заблокирован - рука по Y)
+    CHECK(r.tx.startOutputMonitor(), "startOutputMonitor");
+    r.tx.waitIdle();
+    for (int i = 0; i < 100; ++i) {
+        r.tx.move(2, 1);
+        if (i % 10 == 0) sleepMs(1);
+    }
+    for (int i = 0; i < 5; ++i) r.emu->physMove(0, 2);
+    r.tx.waitIdle();
+    {
+        const OutputTotals ot = r.tx.outputTotals();
+        CHECK(ot.on && ot.x == 200 && ot.y == 110 && ot.seqGaps == 0 && ot.frames > 0, "output %lld,%lld frames %llu gaps %llu",
+              (long long)ot.x, (long long)ot.y, (unsigned long long)ot.frames, (unsigned long long)ot.seqGaps);
+    }
+
     // движение под потоком руки
     for (int i = 0; i < 200; ++i) {
         r.tx.move(1, 0);
@@ -151,11 +169,18 @@ static void testFerrum(const char* title, EmuPort::Config c, Options o = Options
     }
     testMoves(r, 500, 11);
 
+    // catch_xy: окно назад от запроса, чтение не обнуляет (docs: "the amount of x/y mouse input over the last duration")
     int cx = 0, cy = 0;
-    r.tx.catchXY(5, false, cx, cy);  // сброс
+    sleepMs(30);  // всё прежнее движение старше 20 мс
     r.emu->physMove(5, 6);
     r.emu->physMove(-1, 1);
-    CHECK(r.tx.catchXY(5, false, cx, cy) && cx == 4 && cy == 7, "catch_xy %d,%d", cx, cy);
+    CHECK(r.tx.catchXY(20, false, cx, cy) && cx == 4 && cy == 7, "catch_xy %d,%d", cx, cy);
+    CHECK(r.tx.catchXY(20, false, cx, cy) && cx == 4 && cy == 7, "catch_xy again (no reset) %d,%d", cx, cy);
+    r.tx.move(3, 0);
+    r.tx.waitIdle();
+    CHECK(r.tx.catchXY(20, true, cx, cy) && cx == 7 && cy == 7, "catch_xy with sw %d,%d", cx, cy);
+    sleepMs(40);
+    CHECK(r.tx.catchXY(20, true, cx, cy) && cx == 0 && cy == 0, "catch_xy window passed %d,%d", cx, cy);
     bool hm = false;
     CHECK(r.tx.hasMouse(hm) && hm, "has_mouse");
 
@@ -163,6 +188,26 @@ static void testFerrum(const char* title, EmuPort::Config c, Options o = Options
     bool rend = false;
     CHECK(r.tx.rendering(rend) && rend, "rendering() read");
     CHECK(r.emu->rendering() == 1, "rendering untouched %d", r.emu->rendering());
+
+    // API Tweaks: Move Multiplier пользователя режет инжект, транспорт его читает
+    double mul = -1;
+    CHECK(r.tx.moveMultiplier(mul) && mul == 1.0, "move_multiplier %g", mul);
+    r.emu->setMoveMultiplier(0.5);
+    CHECK(r.tx.moveMultiplier(mul) && mul == 0.5, "move_multiplier set by user %g", mul);
+    const int64_t mx0 = r.emu->output().injX;
+    for (int i = 0; i < 10; ++i) {
+        r.tx.move(3, 0);
+        sleepMs(2);  // отдельными строками
+    }
+    r.tx.waitIdle();
+    CHECK(r.emu->output().injX - mx0 == 15, "multiplied path %lld (want 15 of 30)", (long long)(r.emu->output().injX - mx0));
+    r.emu->setMoveMultiplier(1.0);
+    bool flag = true;
+    CHECK(r.tx.noButtonRelease(flag) && !flag, "no_button_release");
+    flag = true;
+    CHECK(r.tx.noBaselineFrame(flag) && !flag, "no_baseline_frame");
+    flag = true;
+    CHECK(r.tx.settingsLocked(flag) && !flag, "settings_locked");
 
     // устройство молча выбросило строку
     r.tx.waitIdle();
@@ -185,6 +230,29 @@ static void testFerrum(const char* title, EmuPort::Config c, Options o = Options
     r.emu->dropConnection(2);
     CHECK(waitFor([&] { return r.tx.stats().reconnects == 1 && r.tx.connected(); }, 3000), "reconnect");
     CHECK(r.tx.waitIdle(1000), "waitIdle after reconnect");
+    // запрос, которого эта версия Ferrum не знает: эхо и ничего ("accepted and ignored. It is echoed back"), без эха - ни
+    // байта. Ответ следующего запроса не должен достаться ему; без эха отказ приходит сразу (проверочный km.version()).
+    {
+        std::string qa, qb;
+        const int64_t t0 = qpcNow();
+        CHECK(!r.tx.query("km.not_supported_query()", qa), "unsupported query fails");
+        const double tq = qpcToMs(qpcNow() - t0);
+        if (!o.echo) CHECK(tq < 100, "unsupported query (echo off) failed fast: %.1f ms", tq);
+        CHECK(r.tx.query("km.lock_mx+()", qb) && qb == "1", "next query after unsupported '%s'", qb.c_str());
+        CHECK(r.tx.stats().queryNoResult >= 1 || o.echo, "queryNoResult %llu", (unsigned long long)r.tx.stats().queryNoResult);
+    }
+    // Ferrum: кнопки после переподключения не повторяются (порт их не сбрасывает; после сброса устройства - отпущены),
+    // монитор доставки включается снова
+    CHECK(r.emu->swButtons() == 0x00, "ferrum: no button replay after device reset %02X", r.emu->swButtons());
+    {
+        std::string qo;
+        CHECK(r.tx.query("ferrum.output()", qo) && qo == "1", "output monitor replayed '%s'", qo.c_str());
+    }
+    r.tx.press(Button::Left);
+    r.tx.waitIdle();
+    r.emu->dropConnection(0);  // только порт: устройство держит нажатие само
+    CHECK(waitFor([&] { return r.tx.stats().reconnects == 2 && r.tx.connected(); }, 3000), "reconnect 2");
+    CHECK(r.tx.waitIdle(1000), "waitIdle after reconnect 2");
     // устройство повторило запрос не буква в букву: результат всё равно доходит
     if (o.echo) {
         r.emu->setEchoOverride("km.lock_mx+(<?>)");
@@ -192,7 +260,7 @@ static void testFerrum(const char* title, EmuPort::Config c, Options o = Options
         CHECK(r.tx.query("km.lock_mx+()", qq) && qq == "1", "query with odd echo '%s'", qq.c_str());
         r.emu->setEchoOverride("");
     }
-    CHECK(r.emu->swButtons() == 0x01, "replay buttons %02X", r.emu->swButtons());
+    CHECK(r.emu->swButtons() == 0x01, "port-only drop: press kept by device %02X", r.emu->swButtons());
     CHECK(r.emu->buttonLocks() == 0x08, "replay btn locks %02X", r.emu->buttonLocks());
     CHECK(r.emu->axisLocked(0, 0) && !r.emu->axisLocked(0, 1), "replay axis lock");
     CHECK(r.emu->axesCb() && r.emu->buttonsCb(), "replay callbacks");
@@ -301,7 +369,104 @@ static void testLegacy() {
     CHECK(!r.tx.setLock(Axis::Wheel, Dir::Both, true), "legacy has no mw lock");
     CHECK(!r.tx.setLock(Axis::X, Dir::Pos, true), "legacy has no directional lock");
     CHECK(r.tx.setLock(Axis::X, Dir::Both, true), "legacy mx lock");
+    CHECK(!r.emu->echo(), "legacy: no echo on device");
     testMoves(r, 500, 5);
+    r.tx.press(Button::Left);
+    std::string q;
+    CHECK(r.tx.query("km.left()", q) && q == "2", "legacy km.left() = 2 (software) '%s'", q.c_str());
+    CHECK(r.tx.query("km.lock_mx()", q) && q == "1", "legacy km.lock_mx() '%s'", q.c_str());
+    double mul;
+    CHECK(!r.tx.moveMultiplier(mul), "legacy has no API Tweaks");
+    // обрыв: повтор состояния без km.echo
+    r.emu->resetDevice();
+    r.emu->dropConnection(1);
+    CHECK(waitFor([&] { return r.tx.stats().reconnects == 1 && r.tx.connected(); }, 3000), "legacy reconnect");
+    CHECK(r.tx.waitIdle(1000), "legacy waitIdle after reconnect");
+    CHECK(r.emu->swButtons() == 0x00 && r.emu->axisLocked(0, 0), "legacy: lock replayed, press not (sw %02X)", r.emu->swButtons());
+    const Stats s = r.tx.stats();
+    CHECK(s.lost == 0 && s.unexpected == 0 && s.queryTimeouts == 0, "legacy lost %llu unexpected %llu timeouts %llu (%s)",
+          (unsigned long long)s.lost, (unsigned long long)s.unexpected, (unsigned long long)s.queryTimeouts, s.lastUnexpected.c_str());
+    r.tx.releaseAllButtons();
+    r.tx.unlockAll();
+    CHECK(r.tx.waitIdle(1000) && r.emu->swButtons() == 0 && !r.emu->axisLocked(0, 0), "legacy release / unlock");
+    printStats(r.tx);
+}
+
+// Эхо есть, а инжект выброшен (мышь после подключения не двигали; мыши нет): видно заранее и монитором доставки.
+static void testDelivery() {
+    std::printf("[Ferrum: инжект выброшен - предупреждения и монитор доставки]\n");
+    {
+        EmuPort::Config c;
+        c.mouseReported = false;
+        Rig r;
+        if (!r.open(c)) {
+            ++g_fail;
+            return;
+        }
+        auto w = r.tx.readinessWarnings();
+        bool baseline = false;
+        for (auto& s : w) baseline = baseline || s.find("no_baseline_frame") != std::string::npos;
+        CHECK(baseline, "warning no_baseline_frame (%zu warnings)", w.size());
+        CHECK(r.tx.startOutputMonitor(), "monitor");
+        for (int i = 0; i < 20; ++i) r.tx.move(5, 0), sleepMs(1);
+        r.tx.waitIdle();
+        CHECK(r.tx.stats().lost == 0 && r.tx.outputTotals().x == 0, "echoed but not delivered: lost %llu output %lld",
+              (unsigned long long)r.tx.stats().lost, (long long)r.tx.outputTotals().x);
+        r.emu->physMove(0, 1);  // мышь прислала первый отчёт
+        for (int i = 0; i < 20; ++i) r.tx.move(5, 0), sleepMs(1);
+        r.tx.waitIdle();
+        CHECK(r.tx.outputTotals().x == 100, "delivered after first report: %lld", (long long)r.tx.outputTotals().x);
+        r.tx.close();
+    }
+    {
+        EmuPort::Config c;
+        c.hasMouse = false;
+        Rig r;
+        if (!r.open(c)) {
+            ++g_fail;
+            return;
+        }
+        auto w = r.tx.readinessWarnings();
+        bool noMouse = false;
+        for (auto& s : w) noMouse = noMouse || s.find("has_mouse") != std::string::npos;
+        CHECK(noMouse, "warning has_mouse (%zu warnings)", w.size());
+        r.tx.close();
+    }
+}
+
+// Legacy на 115200: линия ~11.5 КБ/с, 1000 km.move/с не пролезают. Транспорт не пишет быстрее линии, путь не теряет.
+static void testPacing() {
+    std::printf("[Legacy 115200: запись не быстрее линии]\n");
+    EmuPort::Config c;
+    c.kind = EmuPort::Kind::FerrumLegacy;
+    c.bytesPerSec = 11520;
+    Rig r;
+    if (!r.open(c)) {
+        ++g_fail;
+        return;
+    }
+    CHECK(r.tx.waitIdle(1000), "idle");
+    const uint64_t b0 = r.emu->bytesWritten();
+    const int64_t inj0 = r.emu->output().injX;
+    const int64_t t0 = qpcNow();
+    int64_t sent = 0;
+    for (int i = 0; i < 1000; ++i) {
+        const int64_t due = t0 + msToQpc(i);
+        while (qpcNow() < due) std::this_thread::yield();
+        r.tx.move(7, 0);  // "km.move(7,0)\r\n" = 14 байт; 1000/с = 14 КБ/с > линии
+        sent += 7;
+    }
+    CHECK(r.tx.waitIdle(2000), "idle after burst");
+    const double sec = qpcToMs(qpcNow() - t0) / 1000.0;
+    const uint64_t bytes = r.emu->bytesWritten() - b0;
+    const double limit = 11520 * 0.9 * sec + 256 + 64;
+    const Stats s = r.tx.stats();
+    CHECK(bytes <= limit, "bytes %llu limit %.0f (%.2f s)", (unsigned long long)bytes, limit, sec);
+    CHECK(s.paced > 0 && s.movesMerged > 0, "paced %llu merged %llu", (unsigned long long)s.paced, (unsigned long long)s.movesMerged);
+    CHECK(r.emu->output().injX - inj0 == sent, "path %lld want %lld", (long long)(r.emu->output().injX - inj0), (long long)sent);
+    CHECK(s.disconnects == 0, "no disconnects %llu", (unsigned long long)s.disconnects);
+    std::printf("  %llu байт за %.2f с (%.0f Б/с), команд %llu, слито %llu\n", (unsigned long long)bytes, sec, bytes / sec,
+                (unsigned long long)s.sent, (unsigned long long)s.movesMerged);
 }
 
 int main() {
@@ -324,6 +489,8 @@ int main() {
     testMakcu(Options());
     testMakcu(noEcho);
     testLegacy();
+    testDelivery();
+    testPacing();
     std::printf("\nИТОГ: проверок %d, ошибок %d\n", g_pass + g_fail, g_fail);
     return g_fail ? 1 : 0;
 }

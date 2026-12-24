@@ -66,10 +66,14 @@ int main(int argc, char** argv) {
     if (tx.dialect() == Dialect::Makcu) {
         q("km.device()");
         q("km.screen()");
-    } else {
+    } else if (tx.dialect() == Dialect::Ferrum) {
         q("km.has_mouse()");
         q("ferrum.mouse_rendering()");
         q("ferrum.settings_locked()");
+        q("ferrum.no_button_release()");
+        q("ferrum.no_baseline_frame()");
+        q("ferrum.move_multiplier()");
+        for (const auto& w : tx.readinessWarnings()) std::printf("ВНИМАНИЕ: %s\n", w.c_str());
     }
     bool hm = false;
     if (tx.hasMouse(hm)) std::printf("мышь за устройством: %s\n", hm ? "есть" : "НЕТ");

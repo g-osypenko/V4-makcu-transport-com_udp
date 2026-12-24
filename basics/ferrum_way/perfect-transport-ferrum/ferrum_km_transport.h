@@ -13,8 +13,14 @@
 //   тайм-ауты чтения 0) - правило проекта после синих экранов CH343 (CLAUDE.md §3 п. 8);
 // - по умолчанию эхо включено: каждая команда подтверждается своим эхом, так видно потерю, ERR (MAKCU) и время ответа.
 //   Команды идут конвейером, без ожидания ответа; больше Options::maxInFlight без эха - move() складывает смещения;
-// - нажатые кнопки, блокировки и потоки руки хранятся и повторяются после переподключения порта;
-// - close() отпускает кнопки, снимает блокировки, выключает потоки, возвращает эхо.
+// - блокировки, потоки руки и монитор доставки хранятся и повторяются после переподключения порта; нажатые кнопки -
+//   только на MAKCU (Ferrum порт их не сбрасывает, а пользователь мог снять нажатие сам - Options::replayButtons);
+// - запись не быстрее линии (Legacy 115200 ~11.5 КБ/с): сверх предела move() складывает смещения;
+// - Ferrum без эха: за запросом идёт проверочный km.version() - запрос без результата не крадёт чужой ответ;
+// - close() отпускает кнопки, снимает блокировки, выключает потоки, возвращает эхо. Ferrum сам при закрытии порта сбрасывает
+//   ТОЛЬКО эхо: кнопки и блокировки остались бы (docs: Serial Port / Misc).
+// - Legacy API (CP210x без Ferrum App): эха нет, km.echo нет - эхо не настраивается и не отслеживается.
+// Сверено с документацией через MCP ferrum-docs 2026-12-20 (README §5.1).
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -85,6 +91,7 @@ public:
     virtual bool write(const char* data, size_t n) = 0;  // false - ошибка порта
     virtual int read(char* data, size_t cap) = 0;        // не ждёт: 0 - данных нет, -1 - ошибка порта
     virtual std::string name() const = 0;
+    virtual uint32_t bytesPerSec() const { return 0; }    // пропускная способность линии в байт/с (0 - не ограничена)
 };
 
 class SerialPort : public IPort {
@@ -155,6 +162,9 @@ public:
         return static_cast<int>(got);
     }
     std::string name() const override { return port_; }
+    // 8N1: 10 бит на байт. Для виртуального порта (Ferrum App, usbser MAKCU) скорость условная, но 3-4 Мбод = 300-400 КБ/с
+    // и так не достигаются; ограничение нужно Legacy на 115200 (~11.5 КБ/с, ~680 km.move/с).
+    uint32_t bytesPerSec() const override { return baud_ / 10; }
 
 private:
     std::string port_;
@@ -168,6 +178,21 @@ struct Options {
     int queryTimeoutMs = 200;  // ответ на запрос
     int lostMs = 500;          // эхо не пришло за это время - команда потеряна
     int reconnectMs = 500;     // период попыток открыть порт после обрыва
+    // Повторять нажатые кнопки после переподключения: -1 авто (MAKCU - да; Ferrum - нет: закрытие порта сбрасывает у него
+    // только эхо, кнопки остаются, а пользователь мог снять нажатие физической кнопкой - Hardware Override; повтор нажал бы
+    // её снова). Блокировки и потоки повторяются всегда (повтор безвреден).
+    int replayButtons = -1;
+    // Предел записи в порт, байт/с: -1 авто (90 % от IPort::bytesPerSec()), 0 - без предела. Сверх предела move()
+    // складывает смещения в ещё не отправленную команду: путь не теряется, команды укрупняются.
+    int maxBytesPerSec = -1;
+};
+
+// Что реально получил игровой ПК (Ferrum ferrum.output, бета): рука + инжект после блокировок, масштаба, mouse_proxy.
+struct OutputTotals {
+    bool on = false;
+    int64_t x = 0, y = 0, wheel = 0;
+    uint8_t buttons = 0;  // кнопки последнего кадра
+    uint64_t lines = 0, frames = 0, seqGaps = 0;  // seqGaps - потерянные строки (номер пропущен)
 };
 
 struct Physical {
@@ -179,10 +204,11 @@ struct Physical {
 
 struct Stats {
     uint64_t sent = 0, echoed = 0, lost = 0, errors = 0;  // errors - ERR (MAKCU) на мутации
-    uint64_t queries = 0, queryFailed = 0, queryTimeouts = 0;
+    uint64_t queries = 0, queryFailed = 0, queryTimeouts = 0, queryNoResult = 0;  // queryNoResult: эхо есть, результата нет
     uint64_t moves = 0, movesMerged = 0, movesDropped = 0;
     uint64_t untrackedEcho = 0, unexpected = 0, binaryFrames = 0, callbacks = 0;
     uint64_t disconnects = 0, reconnects = 0, bytesOut = 0, bytesIn = 0;
+    uint64_t paced = 0;  // сколько раз запись отложена пределом байт/с
     double echoAvgMs = 0, echoP50Ms = 0, echoP99Ms = 0, echoMaxMs = 0;
     size_t inFlight = 0, outbox = 0;
     std::string lastError, lastUnexpected;
@@ -214,9 +240,14 @@ public:
         if (!port->open(error)) return false;
         {
             std::lock_guard<std::mutex> g(m_);
+            const uint32_t line = port->bytesPerSec();
             port_ = std::move(port);
             resetStateLocked();
             connected_ = true;
+            rateBps_ = opt_.maxBytesPerSec < 0 ? line * 0.9 : static_cast<double>(opt_.maxBytesPerSec);
+            burstBytes_ = std::max(256.0, rateBps_ * 0.02);  // запас ~20 мс
+            tokens_ = burstBytes_;
+            tokensQpc_ = qpcNow();
         }
         timeBeginPeriod(1);
         stop_ = false;
@@ -240,6 +271,18 @@ public:
             return false;
         }
         std::string e;
+        if (d == Dialect::FerrumLegacy) {
+            // Legacy (порт CP210x без Ferrum App): эха нет вовсе, km.echo в списке команд нет (docs.xferrum.dev, Command
+            // Echoing). Мутации не подтверждаются, запросы приходят одним результатом.
+            {
+                std::lock_guard<std::mutex> g(m_);
+                dialect_ = d;
+                version_ = v;
+                prevEcho_ = -1;
+                echoTracked_ = false;
+            }
+            return true;
+        }
         int prevEcho = -1;
         if (query("km.echo()", e, 300)) prevEcho = (e == "1") ? 1 : (e == "0" ? 0 : -1);
         enqueue(opt_.echo ? "km.echo(1)" : "km.echo(0)", false, nullptr, true);
@@ -279,11 +322,12 @@ public:
                 unlockAllLocked();
                 if (axesOn_) enqueueLocked("km.axes(0)", false, nullptr, false), axesOn_ = false;
                 if (buttonsOn_) enqueueLocked("km.buttons(0)", false, nullptr, false), buttonsOn_ = false;
+                if (output_.on) enqueueLocked("ferrum.output(0)", false, nullptr, false), output_.on = false;
             }
         }
         if (live) {
             std::string e;
-            query("km.echo()", e, 500);  // барьер: всё выше обработано
+            waitIdle(500);  // барьер: всё выше обработано
             int prev;
             {
                 std::lock_guard<std::mutex> g(m_);
@@ -392,6 +436,12 @@ public:
         if (d == Dialect::Makcu) return tap(b, 100);
         std::lock_guard<std::mutex> g(m_);
         if (!connected_) return false;
+        // "The click command will override any presses or releases in place": после клика кнопка вернётся к руке, наше
+        // нажатие (и отложенное отпускание tap) больше не действует - забыть его, чтобы не нажать снова при переподключении.
+        const uint8_t bit = static_cast<uint8_t>(1u << static_cast<int>(b));
+        held_ = static_cast<uint8_t>(held_ & ~bit);
+        scheduled_.erase(std::remove_if(scheduled_.begin(), scheduled_.end(), [&](const Sched& s) { return s.b == b; }),
+                         scheduled_.end());
         enqueueLocked("km.click(" + std::to_string(static_cast<int>(b)) + ")", false, nullptr, false);
         return true;
     }
@@ -456,12 +506,13 @@ public:
         phys_ = Physical();
         phys_.buttons = b;
     }
-    // Ferrum: сколько рука (и, если includeSoftware, инжект) сдвинула мышь за ms (до 1000). Вызов ждёт ms.
+    // Ferrum: сколько рука (и, если includeSoftware, инжект) сдвинула мышь за ПОСЛЕДНИЕ ms (до 1000) - окно назад от
+    // момента запроса, устройство отвечает сразу; чтение ничего не обнуляет (два вызова подряд перекрываются).
     bool catchXY(int ms, bool includeSoftware, int& x, int& y) {
         if (dialect() != Dialect::Ferrum) return false;
         ms = std::max(1, std::min(1000, ms));
         std::string r;
-        if (!query("km.catch_xy(" + std::to_string(ms) + (includeSoftware ? ",true)" : ")"), r, ms + opt_.queryTimeoutMs)) return false;
+        if (!query("km.catch_xy(" + std::to_string(ms) + (includeSoftware ? ",true)" : ")"), r)) return false;
         return parsePair(r, x, y);
     }
     bool hasMouse(bool& yes) {
@@ -487,6 +538,70 @@ public:
         on = r == "1";
         return true;
     }
+    // API Tweaks пользователя (вкладка Ferrum App, хранятся в ней). Только чтение, эталон их не меняет.
+    // Move Multiplier 0..1: КАЖДЫЙ km.move умножается на него (дробь копится, (0,0) не уходит). При значении != 1 путь
+    // на Output PC не равен отправленному - вызывающему надо знать.
+    bool moveMultiplier(double& v) {
+        if (dialect() != Dialect::Ferrum) return false;
+        std::string r;
+        if (!query("ferrum.move_multiplier()", r)) return false;
+        char* end = nullptr;
+        v = std::strtod(r.c_str(), &end);
+        return end && end != r.c_str() && *end == 0;
+    }
+    // No Button Release: km.<кнопка>(0) сразу возвращает кнопку к физической, а не держит отпущенной 40-75 мс.
+    bool noButtonRelease(bool& on) { return readFlag("ferrum.no_button_release()", on); }
+    // Allow Input Before First Device Report: выкл (по умолчанию) - инжект молча выбрасывается, пока мышь после
+    // подключения не прислала ни одного отчёта (её не двигали).
+    bool noBaselineFrame(bool& on) { return readFlag("ferrum.no_baseline_frame()", on); }
+    // Lock Settings from Software: пользователь запретил программам менять настройки (запись молча игнорируется).
+    bool settingsLocked(bool& on) { return readFlag("ferrum.settings_locked()", on); }
+
+    // ---- доставка ------------------------------------------------------------------------------------------------------
+    // Эхо Ferrum значит «строка разобрана», а не «выполнена»: инжект молча выбрасывается без мыши (has_mouse 0), до первого
+    // отчёта мыши (no_baseline_frame 0), под чужим mouse_proxy; Move Multiplier его уменьшает. Здесь - что видно заранее.
+    // Пусто - препятствий не видно. Только Ferrum (на MAKCU - пустой список: там мутации без мыши дают ERR, это видно в stats).
+    std::vector<std::string> readinessWarnings() {
+        std::vector<std::string> w;
+        if (dialect() != Dialect::Ferrum) return w;
+        bool b = false;
+        if (hasMouse(b) && !b) w.push_back("km.has_mouse() = 0: устройства-мыши нет, km.move и кнопки выбрасываются");
+        double mul = 1;
+        if (moveMultiplier(mul) && mul != 1.0) w.push_back("Move Multiplier = " + std::to_string(mul) + ": каждый km.move умножается");
+        if (noBaselineFrame(b) && !b)
+            w.push_back("no_baseline_frame = 0: пока мышь после подключения не двигали, инжект выбрасывается (проверка - монитор доставки)");
+        if (rendering(b) && b) w.push_back("mouse_rendering = 1: ABCurves, движение растягивается на 5-10 мс (не ошибка)");
+        return w;
+    }
+    // Монитор доставки (Ferrum, ferrum.output - бета, «только для отладки»): строки MouseOutput с кадрами, которые игровой ПК
+    // реально получил (рука + инжект после блокировок, масштаба и mouse_proxy). Закрытие порта выключает вывод - после
+    // переподключения эталон включает снова. Сверка: x/y монитора против суммы своих move() плюс руки (km.axes).
+    bool startOutputMonitor() {
+        std::lock_guard<std::mutex> g(m_);
+        if (!connected_ || dialect_ != Dialect::Ferrum) return false;
+        output_ = OutputTotals();
+        output_.on = true;
+        outputSeq_ = -1;
+        enqueueLocked("ferrum.output(1)", false, nullptr, false);
+        return true;
+    }
+    void stopOutputMonitor() {
+        std::lock_guard<std::mutex> g(m_);
+        if (output_.on && connected_) enqueueLocked("ferrum.output(0)", false, nullptr, false);
+        output_.on = false;
+    }
+    OutputTotals outputTotals() const {
+        std::lock_guard<std::mutex> g(m_);
+        return output_;
+    }
+    void resetOutputTotals() {
+        std::lock_guard<std::mutex> g(m_);
+        const bool on = output_.on;
+        const uint8_t b = output_.buttons;
+        output_ = OutputTotals();
+        output_.on = on;
+        output_.buttons = b;
+    }
 
     // ---- общее ----------------------------------------------------------------------------------------------------------
     // Запрос: ждёт строку результата (без эха и приглашения). false - тайм-аут, ERR или обрыв (см. stats().lastError).
@@ -498,6 +613,12 @@ public:
             if (!connected_) return false;
             ++stats_.queries;
             enqueueLocked(cmd, true, q, false, timeoutMs);
+            // Ferrum без эха: запрос без результата (команда не поддерживается) не даёт ни байта - конца ответа не видно.
+            // Следом проверочный km.version() ("kmbox: Ferrum"): пришёл он первым - у запроса результата нет.
+            if (dialect_ == Dialect::Ferrum && !echoTracked_ && normalize(cmd) != "km.version()") {
+                enqueueLocked("km.version()", true, nullptr, false, timeoutMs);
+                outbox_.back().sentinel = true;
+            }
         }
         std::unique_lock<std::mutex> lk(m_);
         cv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return q->done; });
@@ -522,10 +643,10 @@ public:
         enqueueLocked(cmd, false, nullptr, false);
         return true;
     }
-    // Барьер: true, когда устройство обработало всё отправленное раньше.
+    // Барьер: true, когда устройство обработало всё отправленное раньше. Legacy: km.echo нет - запрос блокировки X.
     bool waitIdle(int timeoutMs = 500) {
         std::string e;
-        return query("km.echo()", e, timeoutMs);
+        return query(dialect() == Dialect::FerrumLegacy ? "km.lock_mx()" : "km.echo()", e, timeoutMs);
     }
     // Прочие строки устройства: Keys(...), ControllerAxes(...), ControllerButtons(...), MouseOutput(...).
     void onLine(LineFn f) {
@@ -568,13 +689,14 @@ private:
         enum Kind { Text, Move } kind = Text;
         std::string text;
         int dx = 0, dy = 0;
-        bool isQuery = false, untracked = false;
+        bool isQuery = false, untracked = false, sentinel = false;
         int waitMs = 0;  // запрос: сколько вызывающий ждёт ответа
         std::shared_ptr<Query> q;
     };
     struct Pend {
         std::string norm;  // команда без пробелов: так сравнивается эхо
         bool isQuery = false, echoed = false;
+        bool sentinel = false;  // проверочный km.version() после запроса Ferrum без эха
         std::shared_ptr<Query> q;
         int64_t sentQpc = 0, deadlineQpc = 0;
     };
@@ -589,6 +711,13 @@ private:
         for (char c : s)
             if (c != ' ' && c != '\t' && c != '\'' && c != '"') r += c;
         return r;
+    }
+    bool readFlag(const char* cmd, bool& on) {
+        if (dialect() != Dialect::Ferrum) return false;
+        std::string r;
+        if (!query(cmd, r) || (r != "0" && r != "1")) return false;
+        on = r == "1";
+        return true;
     }
     static bool parsePair(const std::string& r, int& x, int& y) {
         return std::sscanf(r.c_str(), " (%d , %d )", &x, &y) == 2;
@@ -620,6 +749,8 @@ private:
         for (auto& a : axisLock_) a[0] = a[1] = false;
         axesOn_ = buttonsOn_ = false;
         phys_ = Physical();
+        output_ = OutputTotals();
+        outputSeq_ = -1;
         lastEchoKind_ = LastNone;
         lastEchoText_.clear();
         lastEchoQuery_.reset();
@@ -659,8 +790,9 @@ private:
     }
     // Состояние, которое устройство теряет вместе с портом (или могло потерять): повторить после переподключения.
     void replayStateLocked() {
-        enqueueLocked(opt_.echo ? "km.echo(1)" : "km.echo(0)", false, nullptr, true);
-        for (int b = 0; b < 5; ++b)
+        if (dialect_ != Dialect::FerrumLegacy) enqueueLocked(opt_.echo ? "km.echo(1)" : "km.echo(0)", false, nullptr, true);
+        const bool replayButtons = opt_.replayButtons < 0 ? dialect_ == Dialect::Makcu : opt_.replayButtons != 0;
+        for (int b = 0; b < 5 && replayButtons; ++b)
             if (held_ & (1u << b)) enqueueLocked(std::string("km.") + kBtn[b] + "(1)", false, nullptr, false);
         for (int b = 0; b < 5; ++b)
             if (buttonLocks_ & (1u << b)) enqueueLocked(std::string("km.lock_") + kLockBtn[b] + "(1)", false, nullptr, false);
@@ -671,6 +803,10 @@ private:
         }
         if (buttonsOn_) enqueueLocked("km.buttons(1)", false, nullptr, false);
         if (axesOn_) enqueueLocked("km.axes(1)", false, nullptr, false);
+        if (output_.on) {  // "The serial port's output is disabled when the port is closed"
+            outputSeq_ = -1;
+            enqueueLocked("ferrum.output(1)", false, nullptr, false);
+        }
     }
 
     void failQueryLocked(const std::shared_ptr<Query>& q, const char* why) {
@@ -782,16 +918,29 @@ private:
                     }
                     pending_.pop_front();
                 }
-                // отправка
+                // отправка (не быстрее линии: сверх предела move() копит смещения в неотправленной команде)
+                if (rateBps_ > 0) {
+                    tokens_ = std::min(burstBytes_, tokens_ + rateBps_ * qpcToMs(now - tokensQpc_) / 1000.0);
+                    tokensQpc_ = now;
+                }
                 while (!outbox_.empty()) {
                     Out& o = outbox_.front();
                     const bool tracked = o.isQuery || (echoTracked_ && !o.untracked);
                     if (tracked && static_cast<int>(pending_.size()) >= opt_.maxInFlight) break;
                     std::string text = o.kind == Out::Move ? "km.move(" + std::to_string(o.dx) + "," + std::to_string(o.dy) + ")" : o.text;
+                    if (rateBps_ > 0) {
+                        const double need = static_cast<double>(text.size() + 2);
+                        if (tokens_ < std::min(need, burstBytes_)) {  // длиннее запаса - уходит, долг отрабатывается паузой
+                            ++stats_.paced;
+                            break;
+                        }
+                        tokens_ -= need;
+                    }
                     if (tracked) {
                         Pend p;
                         p.norm = normalize(text);
                         p.isQuery = o.isQuery;
+                        p.sentinel = o.sentinel;
                         p.q = o.q;
                         p.sentQpc = now;
                         p.deadlineQpc = now + msToQpc(o.isQuery ? std::max(opt_.lostMs, o.waitMs + 200) : opt_.lostMs);
@@ -949,6 +1098,7 @@ private:
                     }
                     return;
                 }
+                if (name == "MouseOutput") parseOutputLocked(args);
                 if (onLine_) {
                     auto f = onLine_;
                     calls.push_back([f, name, args] { f(name, args); });
@@ -964,11 +1114,18 @@ private:
             if (p.echoed) continue;
             ++seen;
             if (p.norm != norm) continue;
-            // всё неподтверждённое до неё потеряно (устройство молча выбросило строку)
+            // всё неподтверждённое до неё потеряно (устройство молча выбросило строку); запрос до неё с эхом, но без
+            // результата - команда, которую устройство не знает (Ferrum: "accepted and ignored. It is echoed back"):
+            // ответы идут по порядку, раз пришло эхо следующей, результата у него уже не будет
             for (size_t j = 0; j < i;) {
                 if (!pending_[j].echoed) {
                     ++stats_.lost;
                     failQueryLocked(pending_[j].q, "эхо потеряно");
+                    pending_.erase(pending_.begin() + static_cast<long>(j));
+                    --i;
+                } else if (pending_[j].isQuery) {
+                    ++stats_.queryNoResult;
+                    failQueryLocked(pending_[j].q, "нет результата (команда не поддерживается?)");
                     pending_.erase(pending_.begin() + static_cast<long>(j));
                     --i;
                 } else {
@@ -1007,6 +1164,21 @@ private:
         for (size_t i = 0; i < pending_.size(); ++i) {
             Pend& p = pending_[i];
             if (!p.isQuery) continue;
+            if (p.sentinel) {  // ответ проверочного km.version(): запрос перед ним уже разобран
+                if (line != version_) {
+                    ++stats_.unexpected;
+                    stats_.lastUnexpected = line;
+                }
+                pending_.erase(pending_.begin() + static_cast<long>(i));
+                return;
+            }
+            if (!p.echoed && i + 1 < pending_.size() && pending_[i + 1].sentinel && line == version_) {
+                // первым пришёл ответ проверочного: у запроса результата нет (Ferrum не знает команду)
+                ++stats_.queryNoResult;
+                failQueryLocked(p.q, "нет результата (команда не поддерживается?)");
+                pending_.erase(pending_.begin() + static_cast<long>(i), pending_.begin() + static_cast<long>(i) + 2);
+                return;
+            }
             const size_t lp = p.norm.find('(');
             const bool sameName = lp != std::string::npos && norm.compare(0, lp + 1, p.norm, 0, lp + 1) == 0 &&
                                   std::find(recentUntracked_.begin(), recentUntracked_.end(), norm) == recentUntracked_.end();
@@ -1034,6 +1206,31 @@ private:
         }
         ++stats_.unexpected;
         stats_.lastUnexpected = line;
+    }
+    // "seq, [(frame, x, y, scroll, buttons), ...]" - seq 0..255 по кругу, пропуск = потерянная строка
+    void parseOutputLocked(const std::string& args) {
+        if (!output_.on) return;
+        char* end = nullptr;
+        const long seq = std::strtol(args.c_str(), &end, 10);
+        if (end == args.c_str()) return;
+        if (outputSeq_ >= 0) output_.seqGaps += static_cast<uint64_t>((seq - outputSeq_ - 1 + 256) % 256);
+        outputSeq_ = static_cast<int>(seq);
+        ++output_.lines;
+        size_t pos = args.find('[');
+        while (pos != std::string::npos) {
+            pos = args.find('(', pos);
+            if (pos == std::string::npos) break;
+            long long frame = 0;
+            int x = 0, y = 0, s = 0, b = 0;
+            if (std::sscanf(args.c_str() + pos, "( %lld , %d , %d , %d , %d )", &frame, &x, &y, &s, &b) == 5) {
+                output_.x += x;
+                output_.y += y;
+                output_.wheel += s;
+                output_.buttons = static_cast<uint8_t>(b & 0x1F);
+                ++output_.frames;
+            }
+            ++pos;
+        }
     }
     void eraseQueryLocked(const std::shared_ptr<Query>& q) {
         for (size_t i = 0; i < pending_.size(); ++i)
@@ -1090,6 +1287,10 @@ private:
     bool axisLock_[3][2] = {};
     bool axesOn_ = false, buttonsOn_ = false;
     Physical phys_;
+    OutputTotals output_;
+    int outputSeq_ = -1;
+    double rateBps_ = 0, burstBytes_ = 0, tokens_ = 0;
+    int64_t tokensQpc_ = 0;
     MoveFn onMove_;
     ButtonsFn onButtons_;
     LineFn onLine_;
