@@ -23,7 +23,7 @@
 #include <map>
 #include <random>
 
-namespace ferrum_ref {
+namespace km_ref {
 
 class EmuPort : public IPort {
 public:
@@ -560,4 +560,4 @@ private:
     Output outp_;
 };
 
-}  // namespace ferrum_ref
+}  // namespace km_ref

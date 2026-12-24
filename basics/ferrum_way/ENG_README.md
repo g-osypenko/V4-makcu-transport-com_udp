@@ -38,3 +38,6 @@ cannot carry 1000 `km.move`/s - moves now merge instead of overflowing; `Options
 `startOutputMonitor` / `outputTotals`, re-enabled after reconnect); `click()` forgets the held press; on Ferrum presses are no
 longer replayed after reconnect (`Options::replayButtons`, MAKCU unchanged). Self-test: 343 checks, 0 failures. Not run on the
 board (MAKCU path unchanged).
+
+Since 2026-12-24 the code is shared by all `km.*` devices and lives in `../km_way/perfect-transport-km/km_transport.h`;
+`ferrum_km_transport.h` includes it and keeps the `ferrum_ref` name. Self-test after the move: 343 checks, 0 failures; MAKCU 4181: `--check`, `--clicks`, `--locks`, `--move`, `--reconnect` OK.
