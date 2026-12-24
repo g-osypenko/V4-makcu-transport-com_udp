@@ -47,3 +47,7 @@ before each run: the mouse may die. Main fix candidate: two poll rates, 20–50 
 shows 250–500 Hz is enough and 100 Hz is no better than no tracking in the worst case, but only around a stream's start.
 
 **Until fixed:** set `mouse_tracking` false on either channel. Run the matrix on both channels, COM first, 30+ minutes each.
+
+**Update 2026-12-24, V4.181, UDP: the limit has not moved.** Bare `0x63`: 250/s clean for 5 min, 350/s hung at 237 s after 13 reply pauses of
+~100 ms (first one at 80 s); no self-recovery, ping still answers. Reference revision 6 at the 4 ms period: tracking + injection for 5 and 30 min
+(hand moving for ~10 min), no hang. At period 0: two 5-min runs without a hang, but only ~861 Hz; not proven safe. See `ENG_FW_4181_TESTS.md`.

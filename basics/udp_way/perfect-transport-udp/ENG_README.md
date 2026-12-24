@@ -380,7 +380,10 @@ probe `probes/udp_soak.exe`: 510/s hangs in 11-190 s with any opcode, 350/s hung
 a global minimum command period, candidate 4 ms; injection stays 1 kHz with ~4 records per packet, about +2-3 ms of tail (estimate).
 Details: `HANDOFF_UDP_TRACKING_HANG.md`, "Серия 2026-11-13".
 
-**Revision 6 (2026-11-13), in code, not yet verified on the board:** `kMinCommandPeriodUs = 4000` - every command (0x6C, 0x63, buttons, locks,
+**V4.181, 2026-12-24:** revision 6 works unmodified; 30 min of tracking + injection at 4 ms without a hang. After a stop ~4 ms of motion still
+arrives, ~2 ms with `stopMovement()`. Many `move()` calls without a pause cannot be interrupted. See `ENG_FW_4181_TESTS.md`.
+
+**Revision 6 (2026-11-13), verified on V4.122 (3 x 30 min) and V4.181:** `kMinCommandPeriodUs = 4000` - every command (0x6C, 0x63, buttons, locks,
 snapshots, service queries) waits at least 4 ms after the previous one (actual 4-5 ms, the rx thread ticks every 1 ms); only the 0x6A meta
 query after a lost receipt is exempt. `setCommandPeriodUs(us)` changes it live, 0 = old behaviour. `effectiveMaxLag()` = max(setMaxLag,
 ceil(period ms) + 3), i.e. 7 at 4 ms, otherwise the old cap 5 would merge almost every move(). Bench: `track_test.exe --cmdperiod US`.
