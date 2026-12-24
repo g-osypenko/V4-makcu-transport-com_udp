@@ -11,9 +11,11 @@
 //        km.move раз в 1 мс кругами заданной длины. РУКУ НЕ ТРОГАТЬ. Путь в Windows = отправленному, хвост, эхо.
 //        НА MAKCU km.move ИДЁТ ЧЕРЕЗ ИНТЕРПОЛЯТОР ПЛАТЫ: на 4126 этим путём мышь отваливалась (CLAUDE.md §3,
 //        2026-11-27, за 17 с и за 306 с). Прогоны короткие; если мышь пропала - переподключить плату целиком.
-//   controls_ferrum.exe ... --soak 600
+//   controls_ferrum.exe ... --soak 600 [--mouseoff]
 //        km.move раз в 1 мс кругами столько секунд без остановки. РУКУ НЕ ТРОГАТЬ. Строка раз в 10 с. Мышь пропала (move идут,
-//        Raw Input молчит 2 с) - ещё 30 с ждём возврата под той же нагрузкой, потом конец с кодом 3. Путь - по итогу прогона.
+//        Raw Input молчит 2 с) - ещё 30 с ждём возврата под той же нагрузкой, потом конец с кодом 3. Путь сверяется каждую
+//        секунду: строка "путь разошёлся" - когда и на сколько. --mouseoff: после клика ВЫКЛЮЧИТЬ МЫШЬ (10 с на это) -
+//        так видно, теряет ли отсчёты сама плата или сдвинули мышь.
 //   controls_ferrum.exe ... --reconnect [--wait 120]
 //        эталон держит side2 и блокировку X, крутит круги; владелец ВЫДЁРГИВАЕТ USB2 (средний) на 3-5 с и вставляет.
 //        Смотрит: транспорт открыл порт сам, side2 и блокировка X повторены, движение пошло. Потом 4 с ВОДИТЬ.
@@ -389,6 +391,7 @@ int runMove() {
 
 // ---- --soak ------------------------------------------------------------------------------------
 int g_soakS = 0;
+bool g_mouseOff = false;
 
 std::string wallClock() {
     SYSTEMTIME t;
@@ -401,13 +404,18 @@ std::string wallClock() {
 int runSoak() {
     ferrum_ref::Transport tx;
     if (!openTx(tx, nullptr)) return 1;
+    if (g_mouseOff) {
+        say(L"ВЫКЛЮЧИТЕ МЫШЬ ПЕРЕКЛЮЧАТЕЛЕМ СНИЗУ", L"10 с на это; ресивер не вынимать, до надписи ГОТОВО не включать");
+        sleepMs(10000.0);
+    }
     say(L"НЕ ТРОГАЙТЕ МЫШЬ", L"долгий прогон: курсор описывает круги; Esc - досрочно");
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
     sleepMs(1500.0);
-    std::printf("прогон %d с, начало %s\n", g_soakS, wallClock().c_str());
+    std::printf("прогон %d с, начало %s%s\n", g_soakS, wallClock().c_str(), g_mouseOff ? ", мышь выключена" : "");
     std::printf("время    |    с | move/с | Raw/с | пауза Raw, мс | потеряно |  ERR | обрывов | эхо p99 / макс, мс | фокус\n");
     CircleGen c;
-    int64_t sx = 0, sy = 0;
+    int64_t sx = 0, sy = 0, offX = 0, offY = 0;
+    int drifts = 0;
     const int64_t x0 = g_rawSumX.load(), y0 = g_rawSumY.load();
     uint64_t accepted = 0, prevAcc = 0, prevRaw = g_rawTotal.load(), rowAcc = 0, rowRaw = prevRaw;
     const uint64_t raw0 = prevRaw;
@@ -441,6 +449,15 @@ int runSoak() {
             std::printf("[!] %s, %d с: пауза Raw Input %.1f мс\n", wallClock().c_str(), sec, gap);
         }
         if (!foreground()) focusRow = false, ++unfocused;
+        // Хвост ~3 мс по ~2.5 отсчёта: расхождение до ~10 - ещё не дошедшее движение, больше 20 - событие.
+        const int64_t ox = g_rawSumX.load() - x0 - sx, oy = g_rawSumY.load() - y0 - sy;
+        if (std::llabs(ox - offX) > 20 || std::llabs(oy - offY) > 20) {
+            ++drifts;
+            std::printf("[!] %s, %d с: путь разошёлся за секунду на %+lld,%+lld (всего %+lld,%+lld), Raw за секунду %llu\n", wallClock().c_str(),
+                        sec, (long long)(ox - offX), (long long)(oy - offY), (long long)ox, (long long)oy, (unsigned long long)(raw - prevRaw));
+            offX = ox;
+            offY = oy;
+        }
         if (raw == prevRaw && accepted - prevAcc >= 100) ++silent;
         else silent = 0;
         if (!lost && silent >= 2) {
@@ -483,7 +500,7 @@ int runSoak() {
                 ran + 1 < g_soakS ? " (остановлен раньше)" : "", (unsigned long long)accepted, (unsigned long long)(g_rawTotal.load() - raw0),
                 static_cast<double>(g_rawTotal.load() - raw0) / ran, (long long)sx, (long long)sy, (long long)wx, (long long)wy,
                 pathOk ? "точный" : "НЕ СОВПАЛ (мышь трогали? потеря?)");
-    std::printf("мышь пропадала %d раз; наибольшая пауза Raw %.1f мс, пауз > 50 мс %d; секунд без фокуса %d\n", losses, worstGap, gaps50, unfocused);
+    std::printf("мышь пропадала %d раз; наибольшая пауза Raw %.1f мс, пауз > 50 мс %d; секунд без фокуса %d; секунд с расхождением пути %d\n", losses, worstGap, gaps50, unfocused, drifts);
     printTxStats(tx);
     const auto st = tx.stats();
     tx.close();
@@ -655,6 +672,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--locks") == 0) mode = 2, ++modes;
         else if (std::strcmp(argv[i], "--move") == 0) mode = 3, ++modes;
         else if (std::strcmp(argv[i], "--reconnect") == 0) mode = 4, ++modes;
+        else if (std::strcmp(argv[i], "--mouseoff") == 0) g_mouseOff = true;
         else if (std::strcmp(argv[i], "--soak") == 0 && i + 1 < argc) {
             mode = 5, ++modes;
             g_soakS = std::atoi(argv[++i]);
@@ -675,7 +693,7 @@ int main(int argc, char** argv) {
     }
     if (modes != 1 || bad) {
         std::printf("controls_ferrum.exe [--port COM5] [--baud 4000000] --clicks | --locks | --move [--dur 300,1000,3000] [--trials 1] | "
-                    "--soak 600 | --reconnect [--wait 120]\n");
+                    "--soak 600 [--mouseoff] | --reconnect [--wait 120]\n");
         return 2;
     }
     SetConsoleCtrlHandler(onCtrl, TRUE);
