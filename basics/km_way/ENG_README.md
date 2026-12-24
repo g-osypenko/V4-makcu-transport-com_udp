@@ -16,6 +16,7 @@ real Arduino, Pico or ESP32 has been used.** Full details: `README.md` (Russian)
 - `firmware/km_board/` - sample firmware. Compiled for Leonardo, Pico and ESP32-S3, never flashed.
 - Self-tests: `selftest_km.exe` 232 checks, `selftest_emu.exe` (Ferrum / MAKCU) 343 checks, 0 failures.
 
-MAKCU 4181 on the board, 2026-12-24: `auto` found it, `--check`, `--clicks`, `--locks`, `--move`, `--reconnect` all OK, nothing lost.
+MAKCU 4181 on the board, 2026-12-24: `auto` found it, `--check`, `--clicks`, `--locks`, `--move`, `--reconnect` and a 10-minute `--soak`
+all OK, nothing lost, exact path.
 
-Not checked: real simple boards, MAKCU long runs on the shared header.
+Not checked: real simple boards, MAKCU runs over 10 minutes on the shared header.
