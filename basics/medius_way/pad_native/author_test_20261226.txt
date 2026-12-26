@@ -1,0 +1,270 @@
+Medius controller test 3, 2026-12-26 03:24, Microsoft Windows NT 10.0.22631.0
+  Firmware 3.6.0
+  XBOX 360 For Windows  3537:1098
+  Type 2
+
+Leave the controller still
+  At rest: sticks 0,0 and 0,0, triggers 0,0, 1009 reports in 1 s
+      vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+  Buttons           14/14
+  Sticks            8/8
+  Triggers          2/2
+  Quick presses     50/50
+  Delay             0,8 ms, longest 1,4 ms
+  Rumble from Windows (motor, level, ms):
+    0 44975 65535
+    0 0 65535
+    1 44975 65535
+    1 0 65535
+
+Spin both sticks
+  Windows gaps: middle 1,00 ms, 1 ms x4000, 2 ms x0, longer x0, longest 1,3 ms
+  Controller gaps: middle 1,00 ms, 1 ms x4016, 2 ms x0, longer x0, longest 1,0 ms
+  Box gaps: middle 1,00 ms, 1 ms x4016, 2 ms x0, longer x0, longest 1,0 ms
+  4017 reports in, 4017 out, link losses 0 and 0, rate reply E8 03 E8 03 01
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 B8 2D A6 7B A5 DB BA 7E 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 4A 8A 84 F4 74 7D 87 28 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 24 6A 31 4E 3A 82 9B D8 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 3D 8C 13 3F FE 31 76 70 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 E2 48 35 92 30 06 00 80 00 00 00 00 00 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 11 0D FF 7F 12 E1 FF 7F 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 A1 85 FB CE 38 5F D8 A4 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 54 79 93 33 00 80 48 0A 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 F4 84 4E 2F 1E 37 BA 77 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 93 50 B2 97 CD E1 0A 80 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 9A 01 FF 7F 25 DF 59 7F 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 49 A5 58 A0 F6 2D 70 84 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 D5 6A 35 4D BF B2 D4 6A 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 61 81 B2 24 FF 7F D2 F2 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 FF 7F 6C EF 00 80 48 FF 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 B1 B9 86 6F 0C 1B FF 7F 00 00 00 00 20 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 1E E0 3A 80 9D E7 00 80 00 00 00 00 00 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 29 39 CB 76 A3 D3 22 7C 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 80 CC 13 FF 7F 3A FD 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 FF 7F 84 ED 78 81 F8 DA 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 20 2C 3B 7C D9 90 3E 3B 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 E4 39 BD 0E C8 80 6A DD 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 15 48 70 0B 66 C0 7B 73 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 E0 25 B7 0D 6D 3F 0B FC 00 00 00 00 10 00
+  With the box pressing A:
+  Windows gaps: middle 1,00 ms, 1 ms x2978, 2 ms x6, longer x2, longest 9,9 ms
+  Controller gaps: middle 1,00 ms, 1 ms x3009, 2 ms x0, longer x0, longest 1,0 ms
+  Box gaps: middle 1,00 ms, 1 ms x3009, 2 ms x0, longer x0, longest 1,0 ms
+  3010 reports in, 3010 out, link losses 0 and 0, rate reply E8 03 E8 03 01
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 A6 22 E9 0E 71 C3 1E 22 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 1D 1C 7D 0E 8E 05 95 FD 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 1B 21 2D 10 25 BC 28 C8 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 5A 22 97 10 88 92 6B 3D 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 83 1A 09 10 AA 1F F7 0F 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 21 21 84 10 D8 D1 7E DF 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 5A 22 97 10 8C 94 63 4C 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 B5 03 F0 06 4D EE 66 11 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 53 FC A9 FE 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 2A B2 1A FE 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 21 DD 85 3E 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 37 03 53 06 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 72 13 A7 F2 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 27 DC A9 B1 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 C9 9D F2 E4 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 48 B6 F3 2D 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 DD FC AD 3A 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 16 21 E9 01 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 A3 11 9F B5 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 94 B7 18 A3 00 00 00 00 00 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 8F 0F 81 FB 00 80 72 F7 00 00 00 00 00 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 B4 34 28 F8 D6 B3 2C 0C 00 00 00 00 10 00
+    vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 52 11 76 22 F7 EF EC 09 00 00 00 00 10 00
+  Controller        1000 reports/s
+  Box               1000 reports/s, 0 lost
+  Windows           995 reports/s
+Stop
+  Controller        1000 reports/s
+  Box               1000 reports/s, 0 lost
+  Windows           1000 reports/s
+  Quick presses     205/205
+
+Press every button and both triggers
+  Not pressed: none
+  Windows saw 0xF3FF of 0xF3FF
+      key held: none
+      media held: none
+      held: B
+        before vendor endpoint 01, 20 bytes: 00 14 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: A + B
+        before vendor endpoint 01, 20 bytes: 00 14 00 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: B
+        before vendor endpoint 01, 20 bytes: 00 14 00 20 FF FF 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 20 FF FF 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: B
+        before vendor endpoint 01, 20 bytes: 00 14 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: A
+        before vendor endpoint 01, 20 bytes: 00 14 00 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: RB
+        before vendor endpoint 01, 20 bytes: 00 14 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: LB
+        before vendor endpoint 01, 20 bytes: 00 14 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: Left stick press
+        before vendor endpoint 01, 20 bytes: 00 14 40 00 00 00 1A FE B3 F1 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 40 00 00 00 39 FE 4B F2 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 D1 00 83 F3 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 D3 00 29 F3 00 00 00 00 00 00 00 00 10 00
+      held: Right stick press
+        before vendor endpoint 01, 20 bytes: 00 14 80 00 00 00 00 00 00 00 78 FE F3 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 80 00 00 00 00 00 00 00 7D FE DA 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 7B F4 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 EC FF 5C F4 00 00 00 00 10 00
+      held: D-pad up
+        before vendor endpoint 01, 20 bytes: 00 14 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: D-pad left
+        before vendor endpoint 01, 20 bytes: 00 14 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: D-pad down
+        before vendor endpoint 01, 20 bytes: 00 14 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: D-pad right
+        before vendor endpoint 01, 20 bytes: 00 14 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: X
+        before vendor endpoint 01, 20 bytes: 00 14 00 40 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 40 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: Y
+        before vendor endpoint 01, 20 bytes: 00 14 00 80 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 80 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: B
+        before vendor endpoint 01, 20 bytes: 00 14 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 E1 01
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: A
+        before vendor endpoint 01, 20 bytes: 00 14 00 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: Menu
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: View
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+      held: nothing
+        before vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+
+Press the Xbox or Home button, then any back buttons (6 seconds)
+      key held: E7 00 01 46 00
+      key held: none
+      held: Xbox
+        before vendor endpoint 01, 20 bytes: 00 14 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+      held: B + Xbox
+        before vendor endpoint 01, 20 bytes: 00 14 00 24 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+        then   vendor endpoint 01, 20 bytes: 00 14 00 24 00 00 00 00 00 00 00 00 00 00 00 00 00 00 10 00
+
+Keep the controller plugged in (10 seconds)
+  device: 12 01 00 02 00 00 00 40 37 35 98 10 00 01 01 02 00 01
+  configuration: 09 02 69 00 03 01 00 80 32 09 04 00 00 02 FF 5D 01 00 10 21 10 01 01 24 81 14 03 00 03 13 02 00 03 00 07 05 81 03 20 00 01 07 05 02 03 20 00 08 09 04 01 00 01 03 01 01 00 09 21 11 01 00 01 22 56 00 07 05 82 03 10 00 08 09 04 02 00 02 03 00 00 00 09 21 11 01 00 01 22 1D 00 07 05 83 03 40 00 01 07 05 03 03 40 00 08
+  BOS: refused (0xFD)
+  languages: 04 03 09 04
+  string 1: 0A 03 32 00 2E 00 34 00 47 00
+  string 2: 2A 03 58 00 42 00 4F 00 58 00 20 00 33 00 36 00 30 00 20 00 46 00 6F 00 72 00 20 00 57 00 69 00 6E 00 64 00 6F 00 77 00 73 00
+  string 3: refused (0xFD)
+  string 4: refused (0xFD)
+  string 5: refused (0xFD)
+  string 6: refused (0xFD)
+  string 7: refused (0xFD)
+  string 8: refused (0xFD)
+  string EE: 12 03 4D 00 53 00 46 00 54 00 31 00 30 00 30 00 90 00
+  Microsoft compatible ID: 28 00 00 00 00 01 04 00 01 00 00 00 00 00 00 00 00 01 58 55 53 42 31 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+  Microsoft properties: refused (0xFD)
+  Xbox capabilities, inputs: 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E 1E
+  Xbox capabilities, motors: 1E 1E 1E 1E 1E 1E 1E 1E
+  HID reports, interface 1: 05 01 09 06 A1 01 85 01 05 07 19 E0 29 E7 15 00 25 01 75 01 95 08 81 02 95 03 75 01 05 08 19 01 29 03 91 02 95 05 75 01 91 01 95 07 75 08 15 00 26 FF 00 05 07 19 00 2A FF 00 81 00 C0 05 0C 09 01 A1 01 85 03 75 10 95 01 15 00 26 8C 02 19 00 2A 8C 02 81 00 C0
+  HID reports, interface 2: 06 7A FF 09 01 A1 01 09 02 A1 00 09 03 15 00 25 FF 75 08 95 40 81 02 09 05 91 02 C0 C0
+
+Windows devices
+   HID\VID_3537&PID_1098&MI_01&COL02 | HID-compliant consumer control device |  | error 0 | 
+   HID\VID_3537&PID_1098&MI_01&COL01 | HID Keyboard Device | kbdhid | error 0 | 
+   USB\VID_3537&PID_1098&IG_00 | USB Input Device | HidUsb | error 0 | USB\Class_03&Subclass_00&Prot_00 USB\Class_03&Subclass_00 USB\Class_03
+   HID\VID_3537&PID_1098&IG_00 | HID-compliant game controller |  | error 0 | 
+   USB\VID_3537&PID_1098&MI_00 | Xbox 360 Controller for Windows | xusb22 | error 0 | USB\MS_COMP_XUSB10 USB\COMPAT_VID_3537&Class_ff&SubClass_5d&Prot_01 USB\COMPAT_VID_3537&Class_ff&SubClass_5d USB\COMPAT_VID_3537&Class_ff USB\Class_ff&SubClass_5d&Prot_01 USB\Class_ff&SubClass_5d USB\Class_ff
+   USB\VID_3537&PID_1098 | USB Composite Device | usbccgp | error 0 | USB\COMPAT_VID_3537&DevClass_00&SubClass_00&Prot00 USB\COMPAT_VID_3537&DevClass_00&SubClass_00 USB\COMPAT_VID_3537&DevClass_00 USB\DevClass_00&SubClass_00&Prot_00 USB\DevClass_00&SubClass_00 USB\DevClass_00 USB\COMPOSITE
+   USB\VID_1A86&PID_55D3 | USB Serial Device (COM5) | usbser | error 0 | USB\COMPAT_VID_1A86&Class_02&SubClass_02&Prot_01 USB\COMPAT_VID_1A86&Class_02&SubClass_02 USB\COMPAT_VID_1A86&Class_02 USB\Class_02&SubClass_02&Prot_01 USB\Class_02&SubClass_02 USB\Class_02
+   USB\VID_3537&PID_1098&MI_01 | USB Input Device | HidUsb | error 0 | USB\COMPAT_VID_3537&Class_03&SubClass_01&Prot_01 USB\COMPAT_VID_3537&Class_03&SubClass_01 USB\COMPAT_VID_3537&Class_03 USB\Class_03&SubClass_01&Prot_01 USB\Class_03&SubClass_01 USB\Class_03
+   HID\VID_3537&PID_1098&MI_02 | HID-compliant vendor-defined device |  | error 0 | 
+   USB\VID_3537&PID_1098&MI_02 | USB Input Device | HidUsb | error 0 | USB\COMPAT_VID_3537&Class_03&SubClass_00&Prot_00 USB\COMPAT_VID_3537&Class_03&SubClass_00 USB\COMPAT_VID_3537&Class_03 USB\Class_03&SubClass_00&Prot_00 USB\Class_03&SubClass_00 USB\Class_03
+
+Box replies
+  1: D5 08
+  2: 37 35 98 10 00 01 00 02 00 03 58 42 4F 58 20 33 36 30 20 46 6F 72 20 57 69 6E 64 6F 77 73
+  3: 00 00 02 07 0A 02 02 FF 7F 00 00 00 00 00 00 3F 00 00 03 02 0E 00 00 00 00 00 00 00
+  4: E8 03 E8 03 01
+  5: 00 00 00 00 00 00 00 00 00 00 00 00 08 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 0C 00 00 00 00 00 00 00 00 00 00 00
+  6: 00
+  7: 00 00 00 00 00 13 87 1A 00 8C CA FF FF 2F 00 26 06 03 0A FF FF 00 00 00 00 0C FF FF 00 00 00 00 0D FF FF 00 00 00 00
+  11: 03 06 00 01 02 01 03 06 00 01 02 00 00 0F 00 00
+  option 0: 00 00 00
+  option 1: 00 00
+  option 2: 00 00 00 00 00 00 00 E8 03 00
+  option 4: 14 00 00
+  option 5: 02 00 00
+  option 6: 64 00 00 00 00 00
+  option 7: 01
+
+Connections
+
+Box log, 0 damaged frames
+    12,8 s  I (3623853) hostlog: exact polling off
+    34,1 s  I (3645082) hostlog: exact polling on
