@@ -687,7 +687,8 @@ private:
                 if (onMove_) onMove_(e.data.motion.dx, e.data.motion.dy, q.QuadPart);
                 if (onHand_) onHand_(e.data.motion.dx, e.data.motion.dy, px, py, q.QuadPart);
             } else if (e.kind == MEDIUS_CATCH_EVENT_KIND_USAGES && e.data.usages.class_ == MEDIUS_CLASS_BUTTON) {
-                // Снимок удерживаемых кнопок после фронта.
+                // Снимок удерживаемых кнопок. С 3.6.0 поток начинается со снимка уже зажатых (direction Both, и после
+                // переподключения): маску обновляет, событием не считается.
                 uint8_t mask = 0;
                 for (uint16_t i = 0; i < e.data.usages.n && i < MEDIUS_MAX_USAGES; ++i) {
                     const uint16_t id = e.data.usages.usages[i].id;
@@ -695,7 +696,7 @@ private:
                 }
                 std::lock_guard<std::mutex> g(m_);
                 st_.physButtons = mask;
-                ++st_.physButtonEvents;
+                if (e.data.usages.direction != MEDIUS_DIRECTION_BOTH) ++st_.physButtonEvents;
             }
         }
     }
