@@ -371,6 +371,11 @@ static void testLife() {
     CHECK(describePort("COM5", 0x1A86, 0x55D3).linesOff && describePort("COM5", 0x1A86, 0x55D3).bauds[0] == 4000000, "MAKCU");
     CHECK(describePort("COM7", 0x2341, 0x8036).nativeUsb && !describePort("COM7", 0x2341, 0x0043).nativeUsb, "Leonardo / Uno");
     CHECK(describePort("COM8", 0x2E8A, 0x000A).nativeUsb && !describePort("COM9", 0x1234, 1).known, "Pico / незнакомый");
+    {  // порт Ferrum App: ни VID, ни PID, только шина FERRUM
+        const PortInfo f = describePort("COM3", 0, 0, "FERRUM\\VSP\\1&2A7B&0&0000");
+        CHECK(f.known && f.linesOff && !f.board && f.bauds.size() == 1 && f.bauds[0] == 3000000, "Ferrum App: known %d", f.known);
+        CHECK(!describePort("COM3", 0, 0, "ROOT\\PORTS\\0000").known, "чужой виртуальный порт");
+    }
     std::string e;
     CHECK(!SerialPort("COM250", 1200).open(e) && e.find("загрузчик") != std::string::npos, "1200 бод: %s", e.c_str());
 }

@@ -13,8 +13,7 @@ Ferrum. Goal: a COM transport with the medius reference's features. Correctness 
   `km.catch_xy`, `km.click`, `mouse_proxy`, `ferrum.mouse_rendering(0)` (turns off ABCurves humanization, +5-10 ms by default).
 - MAKCU only: the binary protocol (`0x69`/`0x6A` 1000 Hz raw stream), `km.screen/getpos/moveto`, `km.device`, `km.stream`.
 
-Owner decisions 2026-12-11: no physical-mouse scaling (`km.scale_*` - testable only with a real Ferrum), do not turn off the
-smoother (`ferrum.mouse_rendering` is read only).
+Owner decision 2026-12-11: do not turn off the ABCurves renderer (`ferrum.mouse_rendering` is read only).
 
 Files: `perfect-transport-ferrum/ferrum_km_transport.h` (reference), `ferrum_emulator.h` (test-only emulator), `selftest_emu.cpp`,
 `example_ferrum.cpp` (`--check`, queries and 0.2 s locks only), `controls_ferrum.cpp` (window stand: `--clicks`, `--locks`,
@@ -38,6 +37,11 @@ cannot carry 1000 `km.move`/s - moves now merge instead of overflowing; `Options
 `startOutputMonitor` / `outputTotals`, re-enabled after reconnect); `click()` forgets the held press; on Ferrum presses are no
 longer replayed after reconnect (`Options::replayButtons`, MAKCU unchanged). Self-test: 343 checks, 0 failures. Not run on the
 board (MAKCU path unchanged).
+
+First report from a real Ferrum, 2026-12-27 (README §5.2): hand scale is exact (0-200 %, per direction), 1000 `km.move`/s for 3 min with no
+loss, movement arrives ~7 ms late and buttons ~1 ms, a held button and a lock survive closing the port. Added the same day (README §4,
+§5.3; emulator only, 402 checks, 0 failures): `setScale` / `setSensitivity` / `readScale`, the Ferrum App port in `open("auto")` (bus
+`FERRUM`, no VID / PID), `Options::resetOnOpen` (clears what a crashed program left), releases lost in a disconnect are sent again.
 
 Since 2026-12-24 the code is shared by all `km.*` devices and lives in `../km_way/perfect-transport-km/km_transport.h`;
 `ferrum_km_transport.h` includes it and keeps the `ferrum_ref` name. Self-test after the move: 343 checks, 0 failures; MAKCU 4181: `--check`, `--clicks`, `--locks`, `--move`, `--reconnect` OK.

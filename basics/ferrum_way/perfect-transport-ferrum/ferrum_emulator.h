@@ -13,6 +13,12 @@
 // Ferrum Legacy (порт CP210x без приложения): эха нет вовсе ("No command echoing occurs when directly connecting with the
 // Ferrum board"), km.echo в списке команд нет; мутации без ответа; запрос - результат (+ ">>> "?); km.<кнопка>() - 0..3
 // (1 рука, 2 программа, 3 обе).
+// Замеры на настоящем Ferrum (2026-12-27, ../README.md §5.2), уже учтены: km.<кнопка>() видит только руку; закрытие порта не
+// сбрасывает кнопки и блокировки; масштаб действует на следующий же отчёт руки; km.axes видит руку под блокировкой.
+// mouse_proxy (2026-12-27, книга, Mouse Proxy API): слот раз в 125 мкс, окно 3..240 слотов; fetch отдаёт слоты новее последнего
+// modify, modify с другим числом кадров игнорируется, ушедшие слоты пропускаются; пока прокси работает, km.move / click,
+// блокировки, масштаб и отклики km.axes / km.buttons не действуют; закрытие порта прокси не останавливает; stop и повторный
+// start выбрасывают окно. Склейки слотов в отчёт по темпу мыши нет: каждый слот уходит сам.
 // MAKCU: запрос - всегда эхо + результат + приглашение; мутация молчит (эхо выкл.) или эхо + приглашение; ошибка -
 // эхо + ERR + приглашение при любом эхе; события кнопок - двоичные DE AD 03 00 53 01 id state.
 
@@ -35,6 +41,9 @@ public:
         unsigned seed = 1;
         uint32_t bytesPerSec = 0;   // что порт сообщает транспорту (Legacy 115200 -> 11520); сам эмулятор не тормозит
         bool hasMouse = true;       // km.has_mouse(); нет мыши - инжект выбрасывается
+        bool scaleResetsCarry = false;  // ? смена масштаба обнуляет дробный остаток оси (так делает medius; у Ferrum не описано)
+        double scaleLagMs = 0;          // ? масштаб начинает действовать через столько после команды (запрос отвечает сразу)
+        bool oldApp = false;            // ? старое приложение: масштаба, km.axes, ferrum.output и mouse_proxy ещё нет
         bool mouseReported = true;  // мышь уже прислала отчёт; нет - инжект выбрасывается до первого physMove/physButtons
     };
     // Что видит Output PC (игровой ПК): инжект + рука после блокировок и масштаба.
@@ -111,6 +120,13 @@ public:
         std::lock_guard<std::mutex> g(m_);
         catchLog_.push_back({nowUs(), dx, dy, false});
         mouseReported_ = true;
+        if (proxyWin_) {
+            proxyAdvance();
+            pendX_ += dx;
+            pendY_ += dy;
+            pendW_ += w;
+            return;
+        }
         if (axesCb_ && cfg_.kind == Kind::Ferrum)
             out_ += "Axes(" + std::to_string(dx) + ", " + std::to_string(dy) + ", " + std::to_string(w) + ")\r\n>>> ";
         const int64_t x = out_phys(0, dx), y = out_phys(1, dy), s = out_phys(2, w);
@@ -122,6 +138,7 @@ public:
         const uint8_t changed = static_cast<uint8_t>(mask ^ physBtn_);
         physBtn_ = mask;
         mouseReported_ = true;
+        if (proxyWin_) return;
         if (!buttonsCb_ || !changed) return;
         if (cfg_.kind == Kind::Makcu) {
             for (int b = 0; b < 5; ++b)
@@ -145,6 +162,8 @@ public:
         swBtn_ = btnLock_ = 0;
         for (auto& a : axLock_) a[0] = a[1] = false;
         for (auto& a : scale_) a[0] = a[1] = 1.0;
+        for (auto& a : liveScale_) a[0] = a[1] = 1.0;
+        lateScale_.clear();
         axesCb_ = buttonsCb_ = false;
         if (cfg_.kind == Kind::Ferrum) echo_ = true;
     }
@@ -167,8 +186,9 @@ public:
     }
     Output output() {
         std::lock_guard<std::mutex> g(m_);
+        proxyAdvance();
         Output o = outp_;
-        o.buttons = static_cast<uint8_t>(swBtn_ | (physBtn_ & ~btnLock_));
+        o.buttons = proxyWin_ ? proxyBtn_ : static_cast<uint8_t>(swBtn_ | (physBtn_ & ~btnLock_));
         return o;
     }
     uint8_t swButtons() {
@@ -182,6 +202,10 @@ public:
     bool axisLocked(int axis, int dirIdx) {
         std::lock_guard<std::mutex> g(m_);
         return axLock_[axis][dirIdx];
+    }
+    int proxyWindow() {  // 0 - прокси выключен
+        std::lock_guard<std::mutex> g(m_);
+        return proxyWin_;
     }
     double scale(int axis, int dirIdx) {
         std::lock_guard<std::mutex> g(m_);
@@ -224,8 +248,9 @@ private:
         if (!v) return 0;
         const int d = v > 0 ? 0 : 1;
         if (axLock_[axis][d]) return 0;
+        for (; !lateScale_.empty() && lateScale_.front().us <= nowUs(); lateScale_.pop_front()) applyScale(lateScale_.front());
         double& acc = frac_[axis];
-        acc += v * scale_[axis][d];
+        acc += v * liveScale_[axis][d];
         const int64_t whole = static_cast<int64_t>(acc);  // к нулю
         acc -= static_cast<double>(whole);
         (axis == 0 ? outp_.physX : axis == 1 ? outp_.physY : outp_.physWheel) += whole;
@@ -241,10 +266,108 @@ private:
         outFrame_ += 8;
     }
 
+    struct LateScale {
+        int64_t us;
+        int axis, dir;  // dir -1 - оба направления
+        double v;
+    };
+    void applyScale(const LateScale& s) {
+        if (cfg_.scaleResetsCarry) frac_[s.axis] = 0;
+        if (s.dir != 1) liveScale_[s.axis][0] = s.v;
+        if (s.dir != 0) liveScale_[s.axis][1] = s.v;
+    }
+    std::deque<LateScale> lateScale_;
+    double liveScale_[3][2] = {{1, 1}, {1, 1}, {1, 1}};
+
+    // ---- mouse_proxy
+    struct Slot {
+        uint64_t n;
+        int x, y, w;
+        uint8_t b;
+    };
+    void proxyAdvance() {  // добавить слоты до текущего момента, просроченные отдать игровому ПК
+        if (!proxyWin_) return;
+        const int64_t now = nowUs();
+        while (slotUs_ + 125 <= now) {
+            slotUs_ += 125;
+            slots_.push_back({slotN_++, pendX_, pendY_, pendW_, physBtn_});
+            pendX_ = pendY_ = pendW_ = 0;
+            if (slots_.size() <= static_cast<size_t>(proxyWin_)) continue;
+            const Slot s = slots_.front();
+            slots_.pop_front();
+            outp_.physX += s.x;
+            outp_.physY += s.y;
+            outp_.physWheel += s.w;
+            proxyBtn_ = s.b;
+            if (outputOn_ && (s.x || s.y || s.w)) {
+                out_ += "MouseOutput(" + std::to_string(outSeq_) + ", [(" + std::to_string(outFrame_) + ", " + std::to_string(s.x) + ", " +
+                        std::to_string(s.y) + ", " + std::to_string(s.w) + ", " + std::to_string(s.b) + ")])\r\n>>> ";
+                outSeq_ = (outSeq_ + 1) % 256;
+                outFrame_ += 8;
+            }
+        }
+    }
+    int proxyCmd(const std::string& name, const std::vector<std::string>& a, std::string& r) {
+        long v = 0;
+        proxyAdvance();
+        if (name == "mouse_proxy.start") {
+            if (a.size() != 1 || !toInt(a[0], v) || v < 3 || v > 240 || (!mouseReported_ && !noBaseline_)) return 0;
+            proxyWin_ = static_cast<int>(v);
+            slots_.clear();
+            slotUs_ = nowUs();
+            pendX_ = pendY_ = pendW_ = 0;
+            proxyBtn_ = physBtn_;
+            doneN_ = slotN_;
+            fetchCount_ = 0;
+        } else if (name == "mouse_proxy.stop") {
+            proxyWin_ = 0;
+            slots_.clear();
+        } else if (name == "mouse_proxy.fetch") {
+            r = "[ ";
+            fetchCount_ = 0;
+            for (const Slot& s : slots_) {
+                if (s.n < doneN_) continue;
+                if (!fetchCount_++) fetchFirst_ = s.n;
+                r += std::string(r.size() > 2 ? ", " : "") + "(" + std::to_string(s.x) + ", " + std::to_string(s.y) + ", " + std::to_string(s.w) +
+                     ", " + std::to_string(s.b) + ")";
+            }
+            r += " ]";
+            return 1;
+        } else if (name == "mouse_proxy.modify") {
+            if (!proxyWin_ || !fetchCount_ || a.size() != 1) return 0;
+            std::vector<long> n;
+            const char* c = a[0].c_str();
+            while (*c) {
+                char* e = nullptr;
+                if (*c == '-' || std::isdigit(static_cast<unsigned char>(*c))) {
+                    n.push_back(std::strtol(c, &e, 10));
+                    c = e;
+                } else {
+                    ++c;
+                }
+            }
+            if (n.size() != fetchCount_ * 4) return 0;
+            for (Slot& s : slots_) {
+                if (s.n < fetchFirst_ || s.n >= fetchFirst_ + fetchCount_) continue;
+                const size_t k = static_cast<size_t>(s.n - fetchFirst_) * 4;
+                s.x = static_cast<int>(n[k]), s.y = static_cast<int>(n[k + 1]), s.w = static_cast<int>(n[k + 2]);
+                s.b = static_cast<uint8_t>(n[k + 3] & 31);
+            }
+            doneN_ = fetchFirst_ + fetchCount_;
+            fetchCount_ = 0;
+        }
+        return 0;
+    }
+
     // Разбор "имя(арг1,арг2)" -> имя и аргументы; false - строка неверная.
     static bool splitCmd(const std::string& s, std::string& name, std::vector<std::string>& args) {
         const size_t lp = s.find('(');
         if (lp == std::string::npos || lp == 0 || s.back() != ')') return false;
+        if (s.compare(0, lp, "mouse_proxy.modify") == 0) {  // список кадров: один аргумент как есть
+            name = s.substr(0, lp);
+            args.assign(1, s.substr(lp + 1, s.size() - lp - 2));
+            return true;
+        }
         if (s.find('(', lp + 1) != std::string::npos || s.find(')') != s.size() - 1) return false;
         name = s.substr(0, lp);
         args.clear();
@@ -364,6 +487,10 @@ private:
             r = makcu ? "km.MAKCU" : legacy ? "kmbox: 2.0.0 Aug 31 2020 21:49:51" : "kmbox: Ferrum";
             return 1;
         }
+        if (cfg_.oldApp && (name.rfind("mouse_proxy.", 0) == 0 || name.rfind("km.scale_", 0) == 0 || name.rfind("km.ax", 0) == 0 ||
+                            name == "km.catch_xy" || name == "ferrum.output"))
+            return 0;
+        if (name.rfind("mouse_proxy.", 0) == 0 && !makcu && !legacy) return proxyCmd(name, a, r);
         if (name == "km.echo") {
             if (legacy) return 0;  // в Legacy команды нет: молча
             const bool was = echo_;
@@ -377,6 +504,7 @@ private:
             ++outp_.moveCmds;
             // Ferrum: без мыши или до её первого отчёта инжект молча выбрасывается (эхо при этом есть)
             if (!makcu && (!cfg_.hasMouse || (!mouseReported_ && !noBaseline_))) return 0;
+            if (proxyWin_) return 0;
             int64_t ix = x, iy = y;
             if (!makcu && !legacy && moveMul_ != 1.0) {  // Move Multiplier: дробь копится, (0,0) не отправляется
                 mulAccX_ += x * moveMul_;
@@ -405,6 +533,10 @@ private:
                 bool down = (swBtn_ >> b) & 1;
                 if (legacy && a.empty()) {  // Legacy: 0 нет, 1 рука, 2 программа, 3 обе
                     r = std::to_string(((physBtn_ >> b) & 1) | (down ? 2 : 0));
+                    return 1;
+                }
+                if (!makcu && a.empty()) {  // замер на Ferrum 2026-12-27: под нажатием программы отвечает 0
+                    r = std::to_string((physBtn_ >> b) & 1);
                     return 1;
                 }
                 const int rc = boolArg(down);
@@ -454,6 +586,9 @@ private:
                 if (a.size() != 1 || !toDouble(a[0], v) || v < 0 || v > 16) return 0;  // Ferrum: неверное значение игнорируется
                 if (d < 0) scale_[ax][0] = scale_[ax][1] = v;
                 else scale_[ax][d] = v;
+                const LateScale ls{nowUs() + static_cast<int64_t>(cfg_.scaleLagMs * 1000), ax, d, v};
+                if (cfg_.scaleLagMs > 0) lateScale_.push_back(ls);
+                else applyScale(ls);
                 return 0;
             }
         }
@@ -548,6 +683,12 @@ private:
     int64_t outFrame_ = 8000;
     uint64_t bytesWritten_ = 0;
     bool noButtonRelease_ = false, noBaseline_ = false, settingsLocked_ = false;
+    int proxyWin_ = 0, pendX_ = 0, pendY_ = 0, pendW_ = 0;
+    int64_t slotUs_ = 0;
+    uint64_t slotN_ = 0, doneN_ = 0, fetchFirst_ = 0;
+    size_t fetchCount_ = 0;
+    uint8_t proxyBtn_ = 0;
+    std::deque<Slot> slots_;
     struct CatchEv {
         int64_t us;
         int dx, dy;

@@ -23,9 +23,10 @@
 // - запись не быстрее линии (115200 = ~11.5 КБ/с): сверх предела move() складывает смещения;
 // - Ferrum без эха: за запросом идёт проверочный km.version() - запрос без результата не крадёт чужой ответ;
 // - close() отпускает кнопки, снимает блокировки, выключает потоки, возвращает эхо. Ferrum сам при закрытии порта сбрасывает
-//   ТОЛЬКО эхо: кнопки и блокировки остались бы (docs: Serial Port / Misc).
-// - Ferrum: масштаб руки (km.scale_*) не делаем, сглаживатель (ferrum.mouse_rendering) только читаем - решения владельца
-//   2026-12-11. Сверено с документацией Ferrum 2026-12-20 (../../ferrum_way/README.md §5.1).
+//   ТОЛЬКО эхо: кнопки и блокировки остались бы (docs: Serial Port / Misc; замер на настоящем Ferrum 2026-12-27). Поэтому
+//   open() на Ferrum сначала снимает то, что оставила упавшая программа (Options::resetOnOpen);
+// - Ferrum: масштаб руки - setScale / setSensitivity (km.scale_*, с 2026-12-27). Рендерер ABCurves (ferrum.mouse_rendering)
+//   только читаем - решение владельца. Документация и замеры: ../../ferrum_way/README.md §5.1, §5.2.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -217,7 +218,9 @@ struct PortInfo {
     std::vector<uint32_t> bauds = {115200, 3000000, 4000000, 921600};
 };
 
-inline PortInfo describePort(const std::string& port, uint16_t vid, uint16_t pid) {
+// instanceId - id устройства Windows. У порта Ferrum App нет VID / PID, узнаётся он только по шине "FERRUM" в начале id
+// (служба FerrumVsp); имя в Windows - "USB-Enhanced-SERIAL CH343", как у MAKCU, на него не смотреть (замер 2026-12-27).
+inline PortInfo describePort(const std::string& port, uint16_t vid, uint16_t pid, const std::string& instanceId = std::string()) {
     PortInfo i;
     i.port = port;
     i.vid = vid;
@@ -232,7 +235,10 @@ inline PortInfo describePort(const std::string& port, uint16_t vid, uint16_t pid
         i.known = true;
         i.bauds = std::move(b);
     };
-    if (vid == 0x1A86 && pid == 0x55D3) {
+    if (_strnicmp(instanceId.c_str(), "FERRUM\\", 7) == 0) {
+        bridge("Ferrum (Ferrum App)", {3000000});
+        i.linesOff = true;
+    } else if (vid == 0x1A86 && pid == 0x55D3) {
         bridge("CH343 (MAKCU или плата с CH343)", {4000000, 115200, 921600});
         i.linesOff = true;
     } else if (vid == 0x1A86) {
@@ -298,7 +304,7 @@ inline std::vector<PortInfo> listPorts() {
                 unsigned vid = 0, pid = 0;
                 if (const char* v = std::strstr(id, "VID_")) std::sscanf(v + 4, "%4x", &vid);
                 if (const char* p = std::strstr(id, "PID_")) std::sscanf(p + 4, "%4x", &pid);
-                out.push_back(describePort(name, static_cast<uint16_t>(vid), static_cast<uint16_t>(pid)));
+                out.push_back(describePort(name, static_cast<uint16_t>(vid), static_cast<uint16_t>(pid), id));
             }
             destroy(set);
         }
@@ -320,6 +326,10 @@ struct Options {
     // только эхо, кнопки остаются, а пользователь мог снять нажатие физической кнопкой - Hardware Override; повтор нажал бы
     // её снова). Блокировки и потоки повторяются всегда (повтор безвреден).
     int replayButtons = -1;
+    // Ferrum: при open() отпустить кнопки, снять блокировки, вернуть масштаб 100 % и выключить потоки: закрытие порта их не
+    // сбрасывает, и после упавшей программы они остаются. Цена: km.<кнопка>(0) держит кнопку отпущенной 40-75 мс, даже если
+    // её в этот момент жмёт рука. false - не трогать (состоянием Ferrum управляет ещё одна программа).
+    bool resetOnOpen = true;
     // Предел записи в порт, байт/с: -1 авто (90 % от IPort::bytesPerSec()), 0 - без предела. Сверх предела move()
     // складывает смещения в ещё не отправленную команду: путь не теряется, команды укрупняются.
     int maxBytesPerSec = -1;
@@ -517,7 +527,12 @@ private:
             return Refused;
         }
         if (d == Dialect::Ferrum) {
-            std::string fv;
+            if (opt_.resetOnOpen) {
+                std::lock_guard<std::mutex> g(m_);
+                releaseLost_ = 0x1F;
+                syncFerrumLocked();
+            }
+            std::string fv;  // заодно барьер: сброс выше уже обработан
             if (query("ferrum.version()", fv, 300)) {
                 std::lock_guard<std::mutex> g(m_);
                 ferrumVersion_ = fv;
@@ -674,6 +689,7 @@ public:
                 for (int b = 0; b < 5; ++b)
                     if (held_ & (1u << b)) setButtonLocked(static_cast<Button>(b), false);
                 unlockAllLocked();
+                for (int a = 0; a < 3; ++a) setScaleLocked(a, Dir::Both, 1000);
                 if (axesOn_) enqueueLocked("km.axes(0)", false, nullptr, false), axesOn_ = false;
                 if (buttonsOn_) enqueueLocked("km.buttons(0)", false, nullptr, false), buttonsOn_ = false;
                 if (output_.on) enqueueLocked("ferrum.output(0)", false, nullptr, false), output_.on = false;
@@ -836,8 +852,43 @@ public:
                       nullptr, false);
         return connected_;
     }
-    // Масштаба руки (km.scale_*) в эталоне нет - решение владельца 2026-12-11 (проверить можно только на самом Ferrum).
-    // Снять все блокировки (кнопки и оси).
+    // ---- масштаб руки (Ferrum) ------------------------------------------------------------------------------------------
+    // Какая доля движения руки доходит до игры, %: 0..1600, шаг 0.1; 100 - как есть, 0 - не проходит. Инжект не меняется,
+    // startPhysical() видит руку целиком (до масштаба). Замер на Ferrum 2026-12-27: доля точная до ~0.3 %, действует на отчёты
+    // руки сразу после команды, в Windows это видно через ~6 мс (вместе с самой рукой). Дробный остаток руки копится и теряется
+    // только при возврате ровно к 100 % (меньше 1 отсчёта на ось).
+    // Можно менять на ходу хоть каждые 4 мс: повтор того же значения в порт не уходит, неотправленная команда той же оси
+    // заменяется новой. Без связи значение запоминается и уходит после переподключения. false - не Ferrum или вне пределов
+    // (отрицательный масштаб у Ferrum возможен только через mouse_proxy, его здесь нет). Блокировки (setLock) - отдельно.
+    bool setScale(Axis a, Dir d, double percent) {
+        if (!(percent >= 0 && percent <= 1600)) return false;
+        std::lock_guard<std::mutex> g(m_);
+        if (dialect_ != Dialect::Ferrum) return false;
+        setScaleLocked(static_cast<int>(a), d, static_cast<int>(std::lround(percent * 10)));
+        return connected_;
+    }
+    // Вся рука (X и Y, оба направления) - то же имя, что у эталонов MAKCU и medius.
+    bool setSensitivity(double percent) { return setScale(Axis::X, Dir::Both, percent) && setScale(Axis::Y, Dir::Both, percent); }
+    // Что задано транспортом, %. Dir::Both - значение направления "+".
+    double scale(Axis a, Dir d) const {
+        std::lock_guard<std::mutex> g(m_);
+        return scale_[static_cast<int>(a)][d == Dir::Neg ? 1 : 0] / 10.0;
+    }
+    // Что стоит на устройстве, % (запрос; отвечает Ferrum App на ПК).
+    bool readScale(Axis a, double& pos, double& neg) {
+        if (dialect() != Dialect::Ferrum) return false;
+        std::string r;
+        int v[2];
+        if (!query(std::string("km.scale_") + kAxis[static_cast<int>(a)] + "()", r)) return false;
+        const size_t comma = r.find(',');
+        if (r.empty() || r[0] != '(' || comma == std::string::npos) return false;
+        if (!parseMilli(r.c_str() + 1, v[0]) || !parseMilli(r.c_str() + comma + 1, v[1])) return false;
+        pos = v[0] / 10.0;
+        neg = v[1] / 10.0;
+        return true;
+    }
+
+    // Снять все блокировки (кнопки и оси). Масштаб руки не меняет.
     bool unlockAll() {
         std::lock_guard<std::mutex> g(m_);
         unlockAllLocked();
@@ -951,7 +1002,8 @@ public:
         if (moveMultiplier(mul) && mul != 1.0) w.push_back("Move Multiplier = " + std::to_string(mul) + ": каждый km.move умножается");
         if (noBaselineFrame(b) && !b)
             w.push_back("no_baseline_frame = 0: пока мышь после подключения не двигали, инжект выбрасывается (проверка - монитор доставки)");
-        if (rendering(b) && b) w.push_back("mouse_rendering = 1: ABCurves, движение растягивается на 5-10 мс (не ошибка)");
+        if (rendering(b) && b) w.push_back("mouse_rendering = 1: ABCurves, движение (и рука) доходит за ~6-7 мс и тянется ~10 мс, а кнопки за ~1 мс: клик сразу после "
+                                              "move() сработает раньше, чем курсор доедет (не ошибка)");
         return w;
     }
     // Монитор доставки (Ferrum, ferrum.output - бета, «только для отладки»): строки MouseOutput с кадрами, которые игровой ПК
@@ -1091,6 +1143,7 @@ private:
         int dx = 0, dy = 0;
         bool isQuery = false, untracked = false, sentinel = false;
         bool check = false;  // контрольный km.version(): ответ - только строка, равная version_
+        int scaleAxis = -1;  // km.scale_*: ось, чтобы новое значение заменило ещё не отправленное
         int waitMs = 0;  // запрос: сколько вызывающий ждёт ответа
         std::shared_ptr<Query> q;
     };
@@ -1123,6 +1176,25 @@ private:
     }
     static bool parsePair(const std::string& r, int& x, int& y) {
         return std::sscanf(r.c_str(), " (%d , %d )", &x, &y) == 2;
+    }
+    // Дробное число в тысячных. Не strtod / printf: в программе с русской локалью у них десятичная запятая.
+    static bool parseMilli(const char* s, int& milli) {
+        while (*s == ' ') ++s;
+        if (*s < '0' || *s > '9') return false;
+        long v = 0;
+        for (; *s >= '0' && *s <= '9' && v < 1000000; ++s) v = v * 10 + (*s - '0');
+        v *= 1000;
+        if (*s == '.') {
+            ++s;
+            for (int k = 100; *s >= '0' && *s <= '9'; ++s, k /= 10) v += (*s - '0') * k;
+        }
+        milli = static_cast<int>(v);
+        return true;
+    }
+    static std::string milliText(int milli) {
+        std::string s = std::to_string(milli / 1000), f = std::to_string(1000 + milli % 1000).substr(1);
+        while (!f.empty() && f.back() == '0') f.pop_back();
+        return f.empty() ? s : s + "." + f;
     }
     static bool looksLikeCommand(const std::string& line) {
         static const char* prefixes[] = {"km.", "ferrum.", "device.", "mouse_proxy."};
@@ -1159,6 +1231,8 @@ private:
         held_ = 0;
         buttonLocks_ = 0;
         for (auto& a : axisLock_) a[0] = a[1] = false;
+        for (auto& a : scale_) a[0] = a[1] = 1000;
+        releaseLost_ = 0;
         axesOn_ = buttonsOn_ = false;
         phys_ = Physical();
         output_ = OutputTotals();
@@ -1198,6 +1272,60 @@ private:
             scheduled_.erase(std::remove_if(scheduled_.begin(), scheduled_.end(), [&](const Sched& s) { return s.b == b; }),
                              scheduled_.end());
         if (connected_) enqueueLocked(std::string("km.") + kBtn[static_cast<int>(b)] + (down ? "(1)" : "(0)"), false, nullptr, false);
+        else releaseLost_ = down ? (releaseLost_ & ~bit) : (releaseLost_ | bit);
+    }
+    // Одна строка на ось: "km.scale_mx(0.5)", "km.scale_mx+(0.5)" или "km.scale_mx+(0.5);km.scale_mx-(1)" (эхо одно на строку).
+    std::string scaleTextLocked(int a, bool pos, bool neg) const {
+        const std::string n = std::string("km.scale_") + kAxis[a];
+        if (pos && neg && scale_[a][0] == scale_[a][1]) return n + "(" + milliText(scale_[a][0]) + ")";
+        std::string s;
+        if (pos) s = n + "+(" + milliText(scale_[a][0]) + ")";
+        if (neg) s += (s.empty() ? "" : ";") + n + "-(" + milliText(scale_[a][1]) + ")";
+        return s;
+    }
+    void setScaleLocked(int a, Dir d, int milli) {
+        const bool pos = d != Dir::Neg && scale_[a][0] != milli, neg = d != Dir::Pos && scale_[a][1] != milli;
+        if (!pos && !neg) return;
+        if (pos) scale_[a][0] = milli;
+        if (neg) scale_[a][1] = milli;
+        if (!connected_) return;  // уйдёт в syncFerrumLocked() после переподключения
+        for (Out& o : outbox_)
+            if (o.scaleAxis == a) {
+                o.text = scaleTextLocked(a, true, true);
+                return;
+            }
+        enqueueLocked(scaleTextLocked(a, pos, neg), false, nullptr, false);
+        outbox_.back().scaleAxis = a;
+    }
+    // Ferrum: привести устройство к тому, что помнит транспорт. Состояние переживает закрытие порта, а команды, не дошедшие в
+    // момент обрыва, пропали - поэтому шлётся всё целиком, включая «снято». Нажатия не повторяются (Options::replayButtons).
+    void syncFerrumLocked() {
+        for (int b = 0; b < 5; ++b)
+            enqueueLocked(std::string("km.lock_") + kLockBtn[b] + ((buttonLocks_ >> b) & 1 ? "(1)" : "(0)"), false, nullptr, false);
+        for (int a = 0; a < 3; ++a) {
+            const std::string n = std::string("km.lock_") + kAxis[a];
+            if (axisLock_[a][0] == axisLock_[a][1]) {
+                enqueueLocked(n + (axisLock_[a][0] ? "(1)" : "(0)"), false, nullptr, false);
+            } else {
+                enqueueLocked(n + (axisLock_[a][0] ? "+(1)" : "+(0)"), false, nullptr, false);
+                enqueueLocked(n + (axisLock_[a][1] ? "-(1)" : "-(0)"), false, nullptr, false);
+            }
+            enqueueLocked(scaleTextLocked(a, true, true), false, nullptr, false);
+            outbox_.back().scaleAxis = a;
+        }
+        enqueueLocked(buttonsOn_ ? "km.buttons(1)" : "km.buttons(0)", false, nullptr, false);
+        enqueueLocked(axesOn_ ? "km.axes(1)" : "km.axes(0)", false, nullptr, false);
+        releaseLostLocked();
+    }
+    // Отпускания, которые не дошли из-за обрыва: устройство держит кнопку само, пока ему не скажут.
+    void releaseLostLocked() {
+        for (int b = 0; b < 5; ++b)
+            if ((releaseLost_ & ~held_) & (1u << b)) enqueueLocked(std::string("km.") + kBtn[b] + "(0)", false, nullptr, false);
+        releaseLost_ = 0;
+    }
+    void noteLostReleaseLocked(const std::string& cmd) {
+        for (int b = 0; b < 5; ++b)
+            if (cmd == std::string("km.") + kBtn[b] + "(0)") releaseLost_ = static_cast<uint8_t>(releaseLost_ | (1u << b));
     }
     void unlockAllLocked() {
         for (int b = 0; b < 5; ++b)
@@ -1215,6 +1343,15 @@ private:
                                                           : opt_.replayButtons != 0;
         for (int b = 0; b < 5 && replayButtons; ++b)
             if (held_ & (1u << b)) enqueueLocked(std::string("km.") + kBtn[b] + "(1)", false, nullptr, false);
+        if (dialect_ == Dialect::Ferrum) {
+            syncFerrumLocked();
+            if (output_.on) {  // "The serial port's output is disabled when the port is closed"
+                outputSeq_ = -1;
+                enqueueLocked("ferrum.output(1)", false, nullptr, false);
+            }
+            return;
+        }
+        releaseLostLocked();
         for (int b = 0; b < 5; ++b)
             if (buttonLocks_ & (1u << b)) enqueueLocked(std::string("km.lock_") + kLockBtn[b] + "(1)", false, nullptr, false);
         for (int a = 0; a < 3; ++a) {
@@ -1224,10 +1361,6 @@ private:
         }
         if (buttonsOn_) enqueueLocked("km.buttons(1)", false, nullptr, false);
         if (axesOn_) enqueueLocked("km.axes(1)", false, nullptr, false);
-        if (output_.on) {  // "The serial port's output is disabled when the port is closed"
-            outputSeq_ = -1;
-            enqueueLocked("ferrum.output(1)", false, nullptr, false);
-        }
     }
 
     void failQueryLocked(const std::shared_ptr<Query>& q, const char* why) {
@@ -1521,11 +1654,15 @@ private:
         connected_ = false;
         ++stats_.disconnects;
         stats_.lastError = why;
-        for (auto& p : pending_) failQueryLocked(p.q, "обрыв порта");
+        for (auto& p : pending_) {
+            failQueryLocked(p.q, "обрыв порта");
+            noteLostReleaseLocked(p.norm);
+        }
         pending_.clear();
         for (auto& o : outbox_) {
             if (o.kind == Out::Move) stats_.movesDropped += 1;
             failQueryLocked(o.q, "обрыв порта");
+            noteLostReleaseLocked(o.text);
         }
         outbox_.clear();
         wbuf_.clear();
@@ -1866,6 +2003,8 @@ private:
 
     uint8_t held_ = 0, buttonLocks_ = 0;
     bool axisLock_[3][2] = {};
+    int scale_[3][2] = {{1000, 1000}, {1000, 1000}, {1000, 1000}};  // Ferrum: масштаб руки в тысячных, [ось][+, -]
+    uint8_t releaseLost_ = 0;  // кнопки, отпускание которых не дошло (обрыв) - отправить после переподключения
     bool axesOn_ = false, buttonsOn_ = false;
     Physical phys_;
     OutputTotals output_;

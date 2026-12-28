@@ -102,7 +102,7 @@ static void testFerrum(const char* title, EmuPort::Config c, Options o = Options
     r.tx.waitIdle();
     CHECK(r.emu->swButtons() == 0x11, "sw %02X", r.emu->swButtons());
     std::string q;
-    CHECK(r.tx.query("km.left()", q) && q == "1", "km.left() '%s'", q.c_str());
+    CHECK(r.tx.query("km.left()", q) && q == "0", "km.left() sees only the hand '%s'", q.c_str());
     r.tx.releaseAllButtons();
     r.tx.waitIdle();
     CHECK(r.emu->swButtons() == 0, "sw %02X", r.emu->swButtons());
@@ -318,6 +318,132 @@ static void testCloseRestore(EmuPort::Kind kind, bool persistedEcho) {
     if (kind == EmuPort::Kind::Makcu) CHECK(emu.echo() == persistedEcho, "MAKCU echo restored %d", emu.echo());
 }
 
+// Масштаб руки: доля, направления, инжект не тронут, пределы, повтор после обрыва, снятие в close().
+static void testScale(bool echo) {
+    std::printf("[Ferrum: масштаб руки, эхо %s]\n", echo ? "вкл" : "выкл");
+    EmuPort emu((EmuPort::Config()));
+    Transport tx;
+    Options o;
+    o.echo = echo;
+    std::string err;
+    if (!tx.open(std::unique_ptr<IPort>(new KeepPort(&emu)), err, o)) {
+        std::printf("  open failed: %s\n", err.c_str());
+        ++g_fail;
+        return;
+    }
+    auto hand = [&](int n, int dx, int dy) {
+        const auto a = emu.output();
+        for (int i = 0; i < n; ++i) emu.physMove(dx, dy);
+        const auto b = emu.output();
+        return std::make_pair(static_cast<int>(b.physX - a.physX), static_cast<int>(b.physY - a.physY));
+    };
+    CHECK(tx.setSensitivity(25), "setSensitivity");
+    tx.waitIdle();
+    auto h = hand(100, 4, -8);
+    CHECK(h.first == 100 && h.second == -200, "25 %%: %d,%d", h.first, h.second);
+    double p = -1, n = -1;
+    CHECK(tx.readScale(Axis::X, p, n) && p == 25 && n == 25, "readScale %g %g", p, n);
+    CHECK(tx.setScale(Axis::X, Dir::Pos, 33.3), "setScale +");
+    CHECK(tx.readScale(Axis::X, p, n) && p == 33.3 && n == 25, "readScale %g %g", p, n);
+    CHECK(tx.scale(Axis::X, Dir::Pos) == 33.3 && tx.scale(Axis::X, Dir::Neg) == 25, "scale()");
+    // инжект под масштабом идёт целиком, рука видна до масштаба
+    tx.startPhysical();
+    tx.waitIdle();
+    const int64_t i0 = emu.output().injX;
+    tx.move(50, 0);
+    tx.waitIdle();
+    CHECK(emu.output().injX - i0 == 50, "injection not scaled %lld", (long long)(emu.output().injX - i0));
+    tx.resetPhysical();
+    hand(10, 4, 0);
+    CHECK(waitFor([&] { return tx.physical().x == 40; }, 300), "hand before the scale %lld", (long long)tx.physical().x);
+    // повтор значения в порт не уходит
+    tx.waitIdle();
+    const uint64_t s0 = tx.stats().sent;
+    for (int i = 0; i < 50; ++i) tx.setSensitivity(25), tx.setScale(Axis::X, Dir::Pos, 25);
+    sleepMs(20);
+    CHECK(tx.stats().sent - s0 == 1, "same value sent %llu times", (unsigned long long)(tx.stats().sent - s0));
+    // пределы
+    CHECK(!tx.setScale(Axis::X, Dir::Both, -1) && !tx.setScale(Axis::X, Dir::Both, 1601) && !tx.setSensitivity(std::nan("")), "range");
+    CHECK(tx.setScale(Axis::Y, Dir::Neg, 1600) && tx.readScale(Axis::Y, p, n) && p == 25 && n == 1600, "1600 %%: %g %g", p, n);
+    CHECK(tx.setScale(Axis::Wheel, Dir::Both, 0) && tx.readScale(Axis::Wheel, p, n) && p == 0 && n == 0, "wheel 0");
+    // на ходу: 1000 смен, последнее значение на устройстве; команд не больше, чем смен
+    for (int i = 0; i < 1000; ++i) {
+        tx.setSensitivity(5 + i % 96);
+        tx.move(1, 0);
+        if (i % 4 == 0) sleepMs(1);
+    }
+    tx.setSensitivity(60);
+    CHECK(tx.waitIdle(1000) && tx.readScale(Axis::X, p, n) && p == 60 && n == 60 && tx.readScale(Axis::Y, p, n) && p == 60 && n == 60,
+          "after ramp %g %g", p, n);
+    CHECK(tx.stats().lost == 0 && tx.stats().unexpected == 0, "lost %llu unexpected %llu", (unsigned long long)tx.stats().lost,
+          (unsigned long long)tx.stats().unexpected);
+    // обрыв с перезапуском устройства; масштаб меняют, пока связи нет
+    emu.resetDevice();
+    emu.dropConnection(2);
+    CHECK(waitFor([&] { return !tx.connected(); }, 500), "disconnected");
+    CHECK(!tx.setScale(Axis::X, Dir::Pos, 40), "offline: false, but remembered");
+    CHECK(waitFor([&] { return tx.connected(); }, 3000) && tx.waitIdle(1000), "reconnect");
+    CHECK(emu.scale(0, 0) == 0.4 && emu.scale(0, 1) == 0.6 && emu.scale(1, 0) == 0.6, "replayed %g %g %g", emu.scale(0, 0), emu.scale(0, 1),
+          emu.scale(1, 0));
+    tx.close();
+    bool plain = true;
+    for (int a = 0; a < 3; ++a)
+        for (int d = 0; d < 2; ++d) plain = plain && emu.scale(a, d) == 1;
+    CHECK(plain, "close() returns 100 %%");
+}
+
+// Упавшая программа оставила кнопку, блокировку, масштаб и потоки: open() всё снимает.
+static void testLeftovers() {
+    std::printf("[Ferrum: остатки упавшей программы]\n");
+    for (bool reset : {true, false}) {
+        EmuPort emu((EmuPort::Config()));
+        std::string err;
+        emu.open(err);
+        const std::string junk = "km.left(1)\r\nkm.side2(1)\r\nkm.lock_mx(1)\r\nkm.lock_my-(1)\r\nkm.lock_mr(1)\r\nkm.scale_my(0.3)\r\nkm.axes(1)\r\nkm.buttons(1)\r\n";
+        emu.write(junk.data(), junk.size());
+        emu.close();
+        Transport tx;
+        Options o;
+        o.resetOnOpen = reset;
+        CHECK(tx.open(std::unique_ptr<IPort>(new KeepPort(&emu)), err, o), "open: %s", err.c_str());
+        const bool locks = emu.axisLocked(0, 0) || emu.axisLocked(0, 1) || emu.axisLocked(1, 1) || emu.buttonLocks();
+        const bool dirty = emu.swButtons() || locks || emu.scale(1, 0) != 1 || emu.axesCb() || emu.buttonsCb();
+        CHECK(dirty == !reset, "resetOnOpen %d: sw %02X locks %d scale %g", reset, emu.swButtons(), locks, emu.scale(1, 0));
+        CHECK(tx.stats().lost == 0 && tx.stats().unexpected == 0, "lost %llu", (unsigned long long)tx.stats().lost);
+    }
+}
+
+// Отпускание и снятие блокировки не дошли из-за обрыва: устройство держит их само, после переподключения надо снять.
+static void testLostRelease(EmuPort::Kind kind) {
+    std::printf("[%s: отпускание во время обрыва]\n", kind == EmuPort::Kind::Makcu ? "MAKCU" : "Ferrum");
+    EmuPort::Config c;
+    c.kind = kind;
+    Rig r;
+    if (!r.open(c)) {
+        ++g_fail;
+        return;
+    }
+    auto back = [&](uint64_t n) { return waitFor([&] { return r.tx.stats().reconnects == n && r.tx.connected(); }, 3000) && r.tx.waitIdle(1000); };
+    r.tx.press(Button::Left);
+    r.tx.press(Button::Right);
+    r.tx.waitIdle();
+    r.emu->dropConnection(2);
+    CHECK(waitFor([&] { return !r.tx.connected(); }, 500), "disconnected");
+    r.tx.release(Button::Left);  // связи нет
+    CHECK(back(1), "reconnect 1");
+    CHECK(r.emu->swButtons() == 0x02, "released while offline, the other one kept: %02X", r.emu->swButtons());
+    if (kind == EmuPort::Kind::Ferrum) r.tx.setLock(Axis::X, Dir::Both, true);
+    r.tx.waitIdle();
+    r.emu->discardNextLines(kind == EmuPort::Kind::Ferrum ? 2 : 1);  // команды пропали вместе с портом
+    r.tx.release(Button::Right);
+    if (kind == EmuPort::Kind::Ferrum) r.tx.setLock(Axis::X, Dir::Both, false);
+    sleepMs(20);
+    CHECK(r.emu->swButtons() == 0x02, "release was lost: %02X", r.emu->swButtons());
+    r.emu->dropConnection(0);
+    CHECK(back(2), "reconnect 2");
+    CHECK(r.emu->swButtons() == 0 && !r.emu->axisLocked(0, 0), "lost release and unlock repeated: %02X", r.emu->swButtons());
+}
+
 static void testMakcu(Options o) {
     std::printf("[MAKCU km.*, эхо %s]\n", o.echo ? "вкл" : "выкл");
     EmuPort::Config c;
@@ -332,6 +458,7 @@ static void testMakcu(Options o) {
     CHECK(r.tx.version() == "km.MAKCU", "version '%s'", r.tx.version().c_str());
     testMoves(r, 2000, 3);
     CHECK(!r.tx.startPhysical(), "no motion stream on MAKCU");
+    CHECK(!r.tx.setSensitivity(50) && !r.tx.setScale(Axis::X, Dir::Pos, 50), "no hand scale on MAKCU");
     r.tx.waitIdle();
     CHECK(r.emu->buttonsCb(), "km.buttons(1)");
     r.emu->physButtons(0x01);
@@ -370,6 +497,7 @@ static void testLegacy() {
     CHECK(!r.tx.setLock(Axis::X, Dir::Pos, true), "legacy has no directional lock");
     CHECK(r.tx.setLock(Axis::X, Dir::Both, true), "legacy mx lock");
     CHECK(!r.emu->echo(), "legacy: no echo on device");
+    CHECK(!r.tx.setSensitivity(50), "legacy has no scale");
     testMoves(r, 500, 5);
     r.tx.press(Button::Left);
     std::string q;
@@ -486,6 +614,11 @@ int main() {
     testCloseRestore(EmuPort::Kind::Ferrum, false);
     testCloseRestore(EmuPort::Kind::Makcu, false);
     testCloseRestore(EmuPort::Kind::Makcu, true);
+    testScale(true);
+    testScale(false);
+    testLeftovers();
+    testLostRelease(EmuPort::Kind::Ferrum);
+    testLostRelease(EmuPort::Kind::Makcu);
     testMakcu(Options());
     testMakcu(noEcho);
     testLegacy();
