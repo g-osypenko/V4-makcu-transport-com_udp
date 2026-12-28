@@ -45,3 +45,17 @@ board_settings_backup.*
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Local only, what and why: _archive/README.md
+_archive/*
+!_archive/README.md
+*.exe
+*.txt.err
+pad_settings_image.bin
+.stfolder/
+.stignore
+basics/comport_way/driver_backup_ch343/
+basics/field_test/km_field_test.zip
+basics/ferrum_way/ferrum_test/ferrum_test.zip
+basics/ferrum_way/ferrum_test/reports/
+basics/ferrum_way/ferrum_test/ferrum_test/
